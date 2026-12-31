@@ -1,0 +1,779 @@
+/// Core data types for RS-274X / Gerber X2/X3 PCB manufacturing CAM files.
+///
+/// Provides both:
+/// - **Zero-allocation `@derive(Copy)` views** (`Span`, `GerberEvent`, `ApertureDefView`,
+///   `ApertureShapeView`, `MacroPrimView`, `AttrView`) for streaming parsing under
+///   `@budget(max_heap_allocs: 0)`; and
+/// - **Owned high-level AST types** (`GerberDoc`, `GerberCommand`, `ApertureDef`,
+///   `ApertureMacro`, `MacroPrimitive`, `AttributeEntry`) for ergonomic inspection and
+///   round-trip serialization.
+namespace gerber_pcb
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Source Span
+// ---------------------------------------------------------------------------
+
+/// Half-open byte span `[start, end)` referencing the input `[u8]` buffer without allocation.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Construct an empty span at offset `0`.
+@inline(always)
+pub fn Span.empty() -> Span {
+    Span { start: 0u64, end: 0u64 }
+}
+
+/// Byte length of the span.
+@inline(always)
+pub fn Span.len(sp: Span) -> u64 {
+    if sp.end >= sp.start { sp.end - sp.start } else { 0u64 }
+}
+
+/// Returns `true` when the span is empty.
+@inline(always)
+pub fn Span.is_empty(sp: Span) -> bool {
+    sp.end <= sp.start
+}
+
+/// Borrow the underlying byte slice `[sp.start..sp.end]` from `src` (0 allocations).
+@inline(always)
+pub fn Span.slice(sp: Span, src: [u8]) -> [u8] {
+    if sp.start >= src.len() || sp.end <= sp.start {
+        return []
+    }
+    let e: u64 = if sp.end > src.len() { src.len() } else { sp.end }
+    src[sp.start..e]
+}
+
+/// Compare the bytes of `sp` in `src` against an ASCII literal `lit` without allocating.
+@inline(always)
+pub fn Span.eq_str(sp: Span, src: [u8], lit: str) -> bool {
+    let lit_bytes: [u8] = lit
+    slice_eq(sp.slice(src), lit_bytes)
+}
+
+/// Case-insensitive ASCII comparison of `sp` in `src` against `lit` without allocating.
+@inline(always)
+pub fn Span.eq_ascii_ci(sp: Span, src: [u8], lit: str) -> bool {
+    let lit_bytes: [u8] = lit
+    slice_eq_ascii_ci(sp.slice(src), lit_bytes)
+}
+
+/// Materialize a validated UTF-8 owned `str` from `sp` in `src`.
+pub fn Span.to_str(sp: Span, src: [u8]) -> str fails { GerberError } {
+    if sp.is_empty() {
+        return ""
+    }
+    let bytes: [u8] = sp.slice(src)
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { offset: sp.start + at },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modal & Format Enums (`@derive(Copy, Eq, Show)`)
+// ---------------------------------------------------------------------------
+
+/// Zero omission mode declared by `%FS` (`L` = leading zeros omitted, `T` = trailing zeros omitted).
+@derive(Copy, Eq, Show)
+pub enum ZeroOmission {
+    Leading
+    Trailing
+}
+
+/// Coordinate addressing mode (`A` / `G90` = absolute, `I` / `G91` = incremental).
+@derive(Copy, Eq, Show)
+pub enum CoordinateMode {
+    Absolute
+    Incremental
+}
+
+/// Coordinate Format Specification (`%FS[LT][AI]X<x_int><x_dec>Y<y_int><y_dec>*%`).
+@derive(Copy, Eq, Show)
+pub struct CoordFormat {
+    pub zero_omission: ZeroOmission
+    pub mode: CoordinateMode
+    pub x_int: u8
+    pub x_dec: u8
+    pub y_int: u8
+    pub y_dec: u8
+}
+
+/// Construct a symmetric `CoordFormat` with identical X and Y integer/decimal digit counts.
+@inline(always)
+pub fn CoordFormat.new(
+    zero_omission: ZeroOmission,
+    mode: CoordinateMode,
+    integer: u8,
+    decimal: u8,
+) -> CoordFormat {
+    CoordFormat {
+        zero_omission,
+        mode,
+        x_int: integer,
+        x_dec: decimal,
+        y_int: integer,
+        y_dec: decimal,
+    }
+}
+
+/// Construct a `CoordFormat` with independent X and Y integer/decimal digit counts.
+@inline(always)
+pub fn CoordFormat.new_xy(
+    zero_omission: ZeroOmission,
+    mode: CoordinateMode,
+    x_int: u8,
+    x_dec: u8,
+    y_int: u8,
+    y_dec: u8,
+) -> CoordFormat {
+    CoordFormat { zero_omission, mode, x_int, x_dec, y_int, y_dec }
+}
+
+/// Recommended Gerber X2 millimeter coordinate format (`%FSLAX46Y46*%`).
+@inline(always)
+pub fn CoordFormat.default_mm() -> CoordFormat {
+    CoordFormat.new(.Leading, .Absolute, 4u8, 6u8)
+}
+
+/// Returns `true` when `x_int`, `y_int` are in `1..=6` and `x_dec`, `y_dec` are in `1..=6`.
+@inline(always)
+pub fn CoordFormat.is_valid(cf: CoordFormat) -> bool {
+    cf.x_int >= 1u8 && cf.x_int <= 6u8
+        && cf.x_dec >= 1u8 && cf.x_dec <= 6u8
+        && cf.y_int >= 1u8 && cf.y_int <= 6u8
+        && cf.y_dec >= 1u8 && cf.y_dec <= 6u8
+}
+
+/// Dimensional unit (`%MOMM*%` / `G71*` or `%MOIN*%` / `G70*`).
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    Millimeters
+    Inches
+}
+
+/// Interpolation mode (`G01` Linear, `G02` Clockwise Circular, `G03` Counterclockwise Circular).
+@derive(Copy, Eq, Show)
+pub enum InterpolationMode {
+    Linear
+    ClockwiseCircular
+    CounterclockwiseCircular
+}
+
+/// Circular interpolation quadrant mode (`G74` Single Quadrant, `G75` Multi Quadrant).
+@derive(Copy, Eq, Show)
+pub enum QuadrantMode {
+    Single
+    Multi
+}
+
+/// Object polarity (`%LPD*%` Dark / additive, `%LPC*%` Clear / subtractive).
+@derive(Copy, Eq, Show)
+pub enum Polarity {
+    Dark
+    Clear
+}
+
+/// Object mirroring transformation (`%LMN*%`, `%LMX*%`, `%LMY*%`, `%LMXY*%`).
+@derive(Copy, Eq, Show)
+pub enum Mirroring {
+    None
+    X
+    Y
+    XY
+}
+
+/// Deprecated image polarity (`%IPPOS*%` / `%IPNEG*%`).
+@derive(Copy, Eq, Show)
+pub enum ImagePolarity {
+    Positive
+    Negative
+}
+
+/// Deprecated image mirroring (`%MIA0B0*%` .. `%MIA1B1*%`).
+@derive(Copy, Eq, Show)
+pub enum ImageMirroring {
+    None
+    A
+    B
+    AB
+}
+
+/// Deprecated image rotation (`%IR0*%`, `%IR90*%`, `%IR180*%`, `%IR270*%`).
+@derive(Copy, Eq, Show)
+pub enum ImageRotation {
+    Deg0
+    Deg90
+    Deg180
+    Deg270
+}
+
+/// Deprecated image axis selection (`%ASAXBY*%` / `%ASAYBX*%`).
+@derive(Copy, Eq, Show)
+pub enum AxisSelect {
+    AxBy
+    AyBx
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Aperture & Macro Views (`@derive(Copy, Eq, Show)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation aperture geometry view emitted inside `GerberEvent.ApertureDef`.
+@derive(Copy, Eq, Show)
+pub enum ApertureShapeView {
+    /// Standard Circle `C,<diameter>[X<hole_diameter>]`.
+    Circle { pub diameter: f64, pub hole_diameter: Option<f64> }
+    /// Standard Rectangle `R,<x>X<y>[X<hole_diameter>]`.
+    Rectangle { pub x: f64, pub y: f64, pub hole_diameter: Option<f64> }
+    /// Standard Obround `O,<x>X<y>[X<hole_diameter>]`.
+    Obround { pub x: f64, pub y: f64, pub hole_diameter: Option<f64> }
+    /// Standard Regular Polygon `P,<diameter>X<vertices>[X<rotation>[X<hole_diameter>]]`.
+    Polygon {
+        pub diameter: f64
+        pub vertices: u8
+        pub rotation: Option<f64>
+        pub hole_diameter: Option<f64>
+    }
+    /// Custom aperture macro instantiation `<macro_name>[,<arg1>X<arg2>...]`.
+    /// Use `MacroArgIter.new(src, args)` to iterate macro arguments with 0 allocations.
+    Macro { pub name: Span, pub args: Span, pub has_args: bool }
+}
+
+/// Zero-allocation aperture definition (`%ADD<code><shape>*%`).
+@derive(Copy, Eq, Show)
+pub struct ApertureDefView {
+    pub code: i32
+    pub shape: ApertureShapeView
+}
+
+/// Zero-allocation macro decimal operand: numeric literal, `$n` variable, or arithmetic expression span.
+@derive(Copy, Eq, Show)
+pub enum MacroValView {
+    Value(f64)
+    Variable(u32)
+    Expr(Span)
+}
+
+/// Zero-allocation macro boolean (exposure `0`/`1`) operand.
+@derive(Copy, Eq, Show)
+pub enum MacroBoolView {
+    Value(bool)
+    Variable(u32)
+    Expr(Span)
+}
+
+/// Zero-allocation macro unsigned integer (e.g. polygon vertex count) operand.
+@derive(Copy, Eq, Show)
+pub enum MacroIntView {
+    Value(u32)
+    Variable(u32)
+    Expr(Span)
+}
+
+/// Zero-allocation aperture macro body item yielded by `MacroPrimIter`.
+@derive(Copy, Eq, Show)
+pub enum MacroPrimView {
+    /// Primitive code `0`: single-line macro comment (`0 <text>*`).
+    Comment(Span)
+    /// Variable definition (`$<index>=<expr>*`).
+    VarDef { pub index: u32, pub expr: Span }
+    /// Primitive code `1`: Circle (`1,<exp>,<diam>,<cx>,<cy>[,<rot>]*`).
+    Circle {
+        pub exposure: MacroBoolView
+        pub diameter: MacroValView
+        pub center_x: MacroValView
+        pub center_y: MacroValView
+        pub rotation: Option<MacroValView>
+    }
+    /// Primitive code `4`: Outline (`4,<exp>,<n_verts>,<x0>,<y0>,...,<xn>,<yn>,<rot>*`).
+    /// Use `OutlinePointIter.new(src, points_span, num_vertices)` to read vertices with 0 allocs.
+    Outline {
+        pub exposure: MacroBoolView
+        pub num_vertices: u32
+        pub points_span: Span
+        pub rotation: MacroValView
+    }
+    /// Primitive code `5`: Regular Polygon (`5,<exp>,<n_verts>,<cx>,<cy>,<diam>[,<rot>]*`).
+    Polygon {
+        pub exposure: MacroBoolView
+        pub vertices: MacroIntView
+        pub center_x: MacroValView
+        pub center_y: MacroValView
+        pub diameter: MacroValView
+        pub rotation: MacroValView
+    }
+    /// Primitive code `6`: Moire (`6,<cx>,<cy>,<outer_d>,<ring_t>,<gap>,<max_rings>,<cross_t>,<cross_len>,<rot>*`).
+    Moire {
+        pub center_x: MacroValView
+        pub center_y: MacroValView
+        pub outer_diameter: MacroValView
+        pub ring_thickness: MacroValView
+        pub gap: MacroValView
+        pub max_rings: u32
+        pub crosshair_thickness: MacroValView
+        pub crosshair_length: MacroValView
+        pub rotation: MacroValView
+    }
+    /// Primitive code `7`: Thermal (`7,<cx>,<cy>,<outer_d>,<inner_d>,<gap>,<rot>*`).
+    Thermal {
+        pub center_x: MacroValView
+        pub center_y: MacroValView
+        pub outer_diameter: MacroValView
+        pub inner_diameter: MacroValView
+        pub gap: MacroValView
+        pub rotation: MacroValView
+    }
+    /// Primitive code `20`: Vector Line (`20,<exp>,<width>,<sx>,<sy>,<ex>,<ey>[,<rot>]*`).
+    VectorLine {
+        pub exposure: MacroBoolView
+        pub width: MacroValView
+        pub start_x: MacroValView
+        pub start_y: MacroValView
+        pub end_x: MacroValView
+        pub end_y: MacroValView
+        pub rotation: MacroValView
+    }
+    /// Primitive code `21`: Center Line (`21,<exp>,<width>,<height>,<cx>,<cy>[,<rot>]*`).
+    CenterLine {
+        pub exposure: MacroBoolView
+        pub width: MacroValView
+        pub height: MacroValView
+        pub center_x: MacroValView
+        pub center_y: MacroValView
+        pub rotation: MacroValView
+    }
+    /// Primitive code `22`: Lower Left Line (`22,<exp>,<width>,<height>,<llx>,<lly>[,<rot>]*`).
+    LowerLeftLine {
+        pub exposure: MacroBoolView
+        pub width: MacroValView
+        pub height: MacroValView
+        pub lower_left_x: MacroValView
+        pub lower_left_y: MacroValView
+        pub rotation: MacroValView
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Gerber X2 Attribute Views (`%TF`, `%TA`, `%TO`, `%TD`)
+// ---------------------------------------------------------------------------
+
+/// Attribute dictionary namespace (`TF` File, `TA` Aperture, `TO` Object).
+@derive(Copy, Eq, Show)
+pub enum AttrNamespace {
+    File
+    Aperture
+    Object
+}
+
+/// Zero-allocation Gerber X2 attribute view (`name` span + comma-separated `args` span).
+/// Use `AttrArgIter.new(src, attr.args, attr.has_args)` to iterate values with 0 allocs.
+@derive(Copy, Eq, Show)
+pub struct AttrView {
+    pub name: Span
+    pub args: Span
+    pub has_args: bool
+}
+
+/// Recognized standard `.FileFunction` / `%TF` attribute category.
+@derive(Copy, Eq, Show)
+pub enum StandardFileAttr {
+    Part
+    FileFunction
+    FilePolarity
+    SameCoordinates
+    CreationDate
+    GenerationSoftware
+    ProjectId
+    Md5
+    UserDefined
+}
+
+/// Recognized standard `%TA` aperture attribute category.
+@derive(Copy, Eq, Show)
+pub enum StandardApertureAttr {
+    AperFunction
+    DrillTolerance
+    FlashText
+    UserDefined
+}
+
+/// Recognized standard `%TO` object attribute category.
+@derive(Copy, Eq, Show)
+pub enum StandardObjectAttr {
+    Net
+    Pin
+    Component
+    ComponentRotation
+    ComponentManufacturer
+    ComponentMpn
+    ComponentValue
+    ComponentMount
+    ComponentFootprint
+    ComponentPackageName
+    ComponentPackageDescription
+    ComponentHeight
+    ComponentLibraryName
+    ComponentLibraryDescription
+    ComponentSupplier
+    UserDefined
+}
+
+/// Classify a `%TF` file attribute name span without allocating.
+pub fn classify_file_attr(src: [u8], name: Span) -> StandardFileAttr {
+    if name.eq_str(src, ".Part") { return .Part }
+    if name.eq_str(src, ".FileFunction") { return .FileFunction }
+    if name.eq_str(src, ".FilePolarity") { return .FilePolarity }
+    if name.eq_str(src, ".SameCoordinates") { return .SameCoordinates }
+    if name.eq_str(src, ".CreationDate") { return .CreationDate }
+    if name.eq_str(src, ".GenerationSoftware") { return .GenerationSoftware }
+    if name.eq_str(src, ".ProjectId") { return .ProjectId }
+    if name.eq_str(src, ".MD5") { return .Md5 }
+    .UserDefined
+}
+
+/// Classify a `%TA` aperture attribute name span without allocating.
+pub fn classify_aperture_attr(src: [u8], name: Span) -> StandardApertureAttr {
+    if name.eq_str(src, ".AperFunction") { return .AperFunction }
+    if name.eq_str(src, ".DrillTolerance") { return .DrillTolerance }
+    if name.eq_str(src, ".FlashText") { return .FlashText }
+    .UserDefined
+}
+
+/// Classify a `%TO` object attribute name span without allocating.
+pub fn classify_object_attr(src: [u8], name: Span) -> StandardObjectAttr {
+    if name.eq_str(src, ".N") { return .Net }
+    if name.eq_str(src, ".P") { return .Pin }
+    if name.eq_str(src, ".C") { return .Component }
+    if name.eq_str(src, ".CRot") { return .ComponentRotation }
+    if name.eq_str(src, ".CMfr") { return .ComponentManufacturer }
+    if name.eq_str(src, ".CMPN") { return .ComponentMpn }
+    if name.eq_str(src, ".CVal") { return .ComponentValue }
+    if name.eq_str(src, ".CMnt") { return .ComponentMount }
+    if name.eq_str(src, ".CFtp") { return .ComponentFootprint }
+    if name.eq_str(src, ".CPgN") { return .ComponentPackageName }
+    if name.eq_str(src, ".CPgD") { return .ComponentPackageDescription }
+    if name.eq_str(src, ".CHgt") { return .ComponentHeight }
+    if name.eq_str(src, ".CLbN") { return .ComponentLibraryName }
+    if name.eq_str(src, ".CLbD") { return .ComponentLibraryDescription }
+    if name.eq_str(src, ".CSup") { return .ComponentSupplier }
+    .UserDefined
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Streaming Event (`GerberEvent`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation Gerber command event yielded by `GerberCommandIter.next()`.
+///
+/// Coordinates in `Interpolate`, `Move`, and `Flash` are exact scaled `i64` nano-units
+/// (`value * 10^6`, matching `gerber-types` `CoordinateNumber`); use `coord_to_f64()` to
+/// convert to file units (`mm` or `in`).
+@derive(Copy, Eq, Show)
+pub enum GerberEvent {
+    // -- Extended Commands (`%...*%`) --
+    FormatSpec(CoordFormat)
+    Units(Unit)
+    ApertureDef(ApertureDefView)
+    ApertureMacro { pub name: Span, pub body: Span }
+    LoadPolarity(Polarity)
+    LoadMirroring(Mirroring)
+    LoadRotation(f64)
+    LoadScaling(f64)
+    StepRepeatOpen {
+        pub repeat_x: u32
+        pub repeat_y: u32
+        pub step_x: f64
+        pub step_y: f64
+    }
+    StepRepeatClose
+    ApertureBlockOpen(i32)
+    ApertureBlockClose
+    FileAttr(AttrView)
+    ApertureAttr(AttrView)
+    ObjectAttr(AttrView)
+    /// `%TD[<name>]*%` — empty `Span` deletes all aperture & object attributes.
+    DeleteAttr(Span)
+
+    // -- Deprecated Extended Image Commands --
+    ImageName(Span)
+    ImagePolarity(ImagePolarity)
+    ImageMirroring(ImageMirroring)
+    ImageRotation(ImageRotation)
+    ImageOffset { pub a: f64, pub b: f64 }
+    ImageScaling { pub a: f64, pub b: f64 }
+    AxisSelect(AxisSelect)
+
+    // -- Function Codes (`...*`) --
+    /// `D01` Interpolate (Draw line or circular arc). Coordinates in exact `10^-6` nano-units.
+    Interpolate {
+        pub x: Option<i64>
+        pub y: Option<i64>
+        pub i: Option<i64>
+        pub j: Option<i64>
+    }
+    /// `D02` Move current point without drawing. Coordinates in exact `10^-6` nano-units.
+    Move { pub x: Option<i64>, pub y: Option<i64> }
+    /// `D03` Flash current aperture. Coordinates in exact `10^-6` nano-units.
+    Flash { pub x: Option<i64>, pub y: Option<i64> }
+    /// `D10+` Select active aperture by code (`>= 10`).
+    SelectAperture(i32)
+    /// `G01` Linear, `G02` Clockwise Circular, `G03` Counterclockwise Circular.
+    Interpolation(InterpolationMode)
+    /// `G04 <text>*` comment (`is_standard == true` when starting with `#@! `).
+    Comment { pub text: Span, pub is_standard: bool }
+    /// `G36*` Begin region contour mode.
+    RegionBegin
+    /// `G37*` End region contour mode.
+    RegionEnd
+    /// `G54*` Deprecated prepare-for-aperture-select prefix.
+    LegacySelectAperture
+    /// `G70*` (Inches) / `G71*` (Millimeters) deprecated unit codes.
+    LegacyUnits(Unit)
+    /// `G74*` Single-quadrant / `G75*` Multi-quadrant circular interpolation mode.
+    Quadrant(QuadrantMode)
+    /// `G90*` Absolute / `G91*` Incremental deprecated coordinate mode.
+    LegacyCoordMode(CoordinateMode)
+    /// `M02*` (or legacy `M00*`) End of File.
+    EndOfFile
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Owned AST (`GerberDoc`)
+// ---------------------------------------------------------------------------
+
+/// Owned macro decimal operand.
+@derive(Eq, Show)
+pub enum MacroVal {
+    Value(f64)
+    Variable(u32)
+    Expr(str)
+}
+
+/// Owned macro boolean operand.
+@derive(Eq, Show)
+pub enum MacroBool {
+    Value(bool)
+    Variable(u32)
+    Expr(str)
+}
+
+/// Owned macro unsigned integer operand.
+@derive(Eq, Show)
+pub enum MacroInt {
+    Value(u32)
+    Variable(u32)
+    Expr(str)
+}
+
+/// Owned aperture macro primitive or statement.
+@derive(Eq, Show)
+pub enum MacroPrimitive {
+    Comment(str)
+    VarDef { pub index: u32, pub expr: str }
+    Circle {
+        pub exposure: MacroBool
+        pub diameter: MacroVal
+        pub center_x: MacroVal
+        pub center_y: MacroVal
+        pub rotation: Option<MacroVal>
+    }
+    Outline {
+        pub exposure: MacroBool
+        pub points: Vec<(MacroVal, MacroVal)>
+        pub rotation: MacroVal
+    }
+    Polygon {
+        pub exposure: MacroBool
+        pub vertices: MacroInt
+        pub center_x: MacroVal
+        pub center_y: MacroVal
+        pub diameter: MacroVal
+        pub rotation: MacroVal
+    }
+    Moire {
+        pub center_x: MacroVal
+        pub center_y: MacroVal
+        pub outer_diameter: MacroVal
+        pub ring_thickness: MacroVal
+        pub gap: MacroVal
+        pub max_rings: u32
+        pub crosshair_thickness: MacroVal
+        pub crosshair_length: MacroVal
+        pub rotation: MacroVal
+    }
+    Thermal {
+        pub center_x: MacroVal
+        pub center_y: MacroVal
+        pub outer_diameter: MacroVal
+        pub inner_diameter: MacroVal
+        pub gap: MacroVal
+        pub rotation: MacroVal
+    }
+    VectorLine {
+        pub exposure: MacroBool
+        pub width: MacroVal
+        pub start_x: MacroVal
+        pub start_y: MacroVal
+        pub end_x: MacroVal
+        pub end_y: MacroVal
+        pub rotation: MacroVal
+    }
+    CenterLine {
+        pub exposure: MacroBool
+        pub width: MacroVal
+        pub height: MacroVal
+        pub center_x: MacroVal
+        pub center_y: MacroVal
+        pub rotation: MacroVal
+    }
+    LowerLeftLine {
+        pub exposure: MacroBool
+        pub width: MacroVal
+        pub height: MacroVal
+        pub lower_left_x: MacroVal
+        pub lower_left_y: MacroVal
+        pub rotation: MacroVal
+    }
+}
+
+/// Owned aperture macro definition (`%AM<name>*<primitives...>*%`).
+@derive(Eq, Show)
+pub struct ApertureMacro {
+    pub name: str
+    pub primitives: Vec<MacroPrimitive>
+}
+
+/// Owned aperture shape definition.
+@derive(Eq, Show)
+pub enum ApertureShape {
+    Circle { pub diameter: f64, pub hole_diameter: Option<f64> }
+    Rectangle { pub x: f64, pub y: f64, pub hole_diameter: Option<f64> }
+    Obround { pub x: f64, pub y: f64, pub hole_diameter: Option<f64> }
+    Polygon {
+        pub diameter: f64
+        pub vertices: u8
+        pub rotation: Option<f64>
+        pub hole_diameter: Option<f64>
+    }
+    Macro { pub name: str, pub params: Vec<MacroVal> }
+}
+
+/// Owned aperture definition (`%ADD<code><shape>*%`).
+@derive(Eq, Show)
+pub struct ApertureDef {
+    pub code: i32
+    pub shape: ApertureShape
+}
+
+/// Owned Gerber X2 attribute entry (`%TF`, `%TA`, or `%TO`).
+@derive(Eq, Show)
+pub struct AttributeEntry {
+    pub name: str
+    pub values: Vec<str>
+}
+
+/// Owned high-level Gerber command in `GerberDoc.commands`.
+@derive(Eq, Show)
+pub enum GerberCommand {
+    FormatSpec(CoordFormat)
+    Units(Unit)
+    ApertureDef(ApertureDef)
+    ApertureMacro(ApertureMacro)
+    LoadPolarity(Polarity)
+    LoadMirroring(Mirroring)
+    LoadRotation(f64)
+    LoadScaling(f64)
+    StepRepeatOpen {
+        pub repeat_x: u32
+        pub repeat_y: u32
+        pub step_x: f64
+        pub step_y: f64
+    }
+    StepRepeatClose
+    ApertureBlockOpen(i32)
+    ApertureBlockClose
+    FileAttr(AttributeEntry)
+    ApertureAttr(AttributeEntry)
+    ObjectAttr(AttributeEntry)
+    DeleteAttr(Option<str>)
+    ImageName(str)
+    ImagePolarity(ImagePolarity)
+    ImageMirroring(ImageMirroring)
+    ImageRotation(ImageRotation)
+    ImageOffset { pub a: f64, pub b: f64 }
+    ImageScaling { pub a: f64, pub b: f64 }
+    AxisSelect(AxisSelect)
+    Interpolate {
+        pub x: Option<i64>
+        pub y: Option<i64>
+        pub i: Option<i64>
+        pub j: Option<i64>
+    }
+    Move { pub x: Option<i64>, pub y: Option<i64> }
+    Flash { pub x: Option<i64>, pub y: Option<i64> }
+    SelectAperture(i32)
+    Interpolation(InterpolationMode)
+    Comment { pub text: str, pub is_standard: bool }
+    RegionBegin
+    RegionEnd
+    LegacySelectAperture
+    LegacyUnits(Unit)
+    Quadrant(QuadrantMode)
+    LegacyCoordMode(CoordinateMode)
+    EndOfFile
+}
+
+/// High-level parsed Gerber RS-274X / X2/X3 PCB document AST.
+@derive(Eq, Show)
+pub struct GerberDoc {
+    pub format_spec: Option<CoordFormat>
+    pub units: Option<Unit>
+    pub image_name: Option<str>
+    pub apertures: Vec<ApertureDef>
+    pub macros: Vec<ApertureMacro>
+    pub file_attributes: Vec<AttributeEntry>
+    pub commands: Vec<GerberCommand>
+}
+
+/// Construct an empty `GerberDoc`.
+pub fn GerberDoc.new() -> GerberDoc {
+    GerberDoc {
+        format_spec: .None,
+        units: .None,
+        image_name: .None,
+        apertures: Vec.new<ApertureDef>(),
+        macros: Vec.new<ApertureMacro>(),
+        file_attributes: Vec.new<AttributeEntry>(),
+        commands: Vec.new<GerberCommand>(),
+    }
+}
+
+/// Find an aperture definition by D-code (`>= 10`), returning its index in `doc.apertures`.
+pub fn GerberDoc.find_aperture_index(doc: GerberDoc, code: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = doc.apertures.len()
+    while i < n {
+        if doc.apertures[i].code == code {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Find an aperture macro definition by name, returning its index in `doc.macros`.
+pub fn GerberDoc.find_macro_index(doc: GerberDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = doc.macros.len()
+    while i < n {
+        if doc.macros[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}

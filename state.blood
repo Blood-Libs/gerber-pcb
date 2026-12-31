@@ -1,0 +1,555 @@
+/// Modal RS-274X / Gerber X2/X3 geometric state machine and exact PCB bounding-box engine.
+///
+/// Tracks `CoordFormat`, `Unit`, `InterpolationMode`, `QuadrantMode`, `Polarity`,
+/// `Mirroring`, `Rotation`, `Scaling`, `StepAndRepeat`, active aperture, exact fixed-point
+/// `(x, y)` cursor (`10^-6` nano-units), and exact 2D PCB bounding box across linear draws,
+/// circular arcs (`G02`/`G03` in both `G74` single-quadrant and `G75` multi-quadrant modes,
+/// including cardinal circle extrema), aperture flashes (`D03`), and filled regions (`G36`/`G37`).
+namespace gerber_pcb
+
+/// Axis-aligned 2D PCB bounding box in file units (`mm` or `in`).
+@derive(Copy, Eq, Show)
+pub struct BoundingBox {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub valid: bool
+}
+
+/// Construct an empty (uninitialized) bounding box.
+@inline(always)
+pub fn BoundingBox.empty() -> BoundingBox {
+    BoundingBox { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0, valid: false }
+}
+
+/// Expand `bb` to enclose point `(x, y)`.
+@inline(always)
+pub fn BoundingBox.expand_point(mut bb: BoundingBox, x: f64, y: f64) {
+    if !bb.valid {
+        bb.min_x = x
+        bb.min_y = y
+        bb.max_x = x
+        bb.max_y = y
+        bb.valid = true
+    } else {
+        if x < bb.min_x { bb.min_x = x }
+        if y < bb.min_y { bb.min_y = y }
+        if x > bb.max_x { bb.max_x = x }
+        if y > bb.max_y { bb.max_y = y }
+    }
+}
+
+/// Expand `bb` to enclose a rectangle centered at `(cx, cy)` with half-extents `(hx, hy)`.
+@inline(always)
+pub fn BoundingBox.expand_rect(mut bb: BoundingBox, cx: f64, cy: f64, hx: f64, hy: f64) {
+    let ax: f64 = hx.abs()
+    let ay: f64 = hy.abs()
+    bb.expand_point(cx - ax, cy - ay)
+    bb.expand_point(cx + ax, cy + ay)
+}
+
+/// Expand `bb` to enclose `other` if `other.valid`.
+@inline(always)
+pub fn BoundingBox.union(mut bb: BoundingBox, other: BoundingBox) {
+    if !other.valid {
+        return
+    }
+    bb.expand_point(other.min_x, other.min_y)
+    bb.expand_point(other.max_x, other.max_y)
+}
+
+/// Total bounding-box width (`max_x - min_x`), or `0.0` when empty.
+@inline(always)
+pub fn BoundingBox.width(bb: BoundingBox) -> f64 {
+    if bb.valid { bb.max_x - bb.min_x } else { 0.0 }
+}
+
+/// Total bounding-box height (`max_y - min_y`), or `0.0` when empty.
+@inline(always)
+pub fn BoundingBox.height(bb: BoundingBox) -> f64 {
+    if bb.valid { bb.max_y - bb.min_y } else { 0.0 }
+}
+
+/// Half-width and half-height extent of an aperture shape (in file units).
+@derive(Copy, Eq, Show)
+pub struct ApertureExtent {
+    pub code: i32
+    pub half_x: f64
+    pub half_y: f64
+}
+
+/// Compute half-extents `(half_x, half_y)` for a zero-alloc `ApertureShapeView`.
+@inline(always)
+pub fn aperture_view_half_extents(shape: ApertureShapeView) -> (f64, f64) {
+    match shape {
+        .Circle { diameter, .. } => {
+            let r: f64 = diameter.abs() * 0.5
+            (r, r)
+        }
+        .Rectangle { x, y, .. } => (x.abs() * 0.5, y.abs() * 0.5),
+        .Obround { x, y, .. } => (x.abs() * 0.5, y.abs() * 0.5),
+        .Polygon { diameter, .. } => {
+            let r: f64 = diameter.abs() * 0.5
+            (r, r)
+        }
+        .Macro { .. } => (0.0, 0.0),
+    }
+}
+
+/// Compute half-extents `(half_x, half_y)` for an owned `ApertureShape`.
+@inline(always)
+pub fn aperture_half_extents(shape: ApertureShape) -> (f64, f64) {
+    match shape {
+        .Circle { diameter, .. } => {
+            let r: f64 = diameter.abs() * 0.5
+            (r, r)
+        }
+        .Rectangle { x, y, .. } => (x.abs() * 0.5, y.abs() * 0.5),
+        .Obround { x, y, .. } => (x.abs() * 0.5, y.abs() * 0.5),
+        .Polygon { diameter, .. } => {
+            let r: f64 = diameter.abs() * 0.5
+            (r, r)
+        }
+        .Macro { .. } => (0.0, 0.0),
+    }
+}
+
+/// Modal Gerber graphics state machine (zero heap allocations).
+@derive(Eq, Show)
+pub struct GraphicsState {
+    pub coord_format: Option<CoordFormat>
+    pub units: Option<Unit>
+    pub coord_mode: CoordinateMode
+    pub interpolation: InterpolationMode
+    pub quadrant: Option<QuadrantMode>
+    pub polarity: Polarity
+    pub mirroring: Mirroring
+    pub rotation_deg: f64
+    pub scaling: f64
+    pub in_region: bool
+    pub in_aperture_block: bool
+    pub sr_repeat_x: u32
+    pub sr_repeat_y: u32
+    pub sr_step_x: f64
+    pub sr_step_y: f64
+    pub current_aperture: Option<i32>
+    /// Current X coordinate in exact `10^-6` nano-units.
+    pub current_x: i64
+    /// Current Y coordinate in exact `10^-6` nano-units.
+    pub current_y: i64
+    pub has_position: bool
+    pub bbox: BoundingBox
+    pub draw_count: u64
+    pub move_count: u64
+    pub flash_count: u64
+    pub arc_count: u64
+    pub region_count: u64
+}
+
+/// Construct a fresh RS-274X initial graphics state.
+pub fn GraphicsState.new() -> GraphicsState {
+    GraphicsState {
+        coord_format: .None,
+        units: .None,
+        coord_mode: .Absolute,
+        interpolation: .Linear,
+        quadrant: .None,
+        polarity: .Dark,
+        mirroring: .None,
+        rotation_deg: 0.0,
+        scaling: 1.0,
+        in_region: false,
+        in_aperture_block: false,
+        sr_repeat_x: 1u32,
+        sr_repeat_y: 1u32,
+        sr_step_x: 0.0,
+        sr_step_y: 0.0,
+        current_aperture: .None,
+        current_x: 0i64,
+        current_y: 0i64,
+        has_position: false,
+        bbox: BoundingBox.empty(),
+        draw_count: 0u64,
+        move_count: 0u64,
+        flash_count: 0u64,
+        arc_count: 0u64,
+        region_count: 0u64,
+    }
+}
+
+/// Current X position converted to `f64` file units (`mm` or `in`).
+@inline(always)
+pub fn GraphicsState.x_f64(st: GraphicsState) -> f64 {
+    coord_to_f64(st.current_x)
+}
+
+/// Current Y position converted to `f64` file units (`mm` or `in`).
+@inline(always)
+pub fn GraphicsState.y_f64(st: GraphicsState) -> f64 {
+    coord_to_f64(st.current_y)
+}
+
+@inline(always)
+priv fn norm_angle_pos(a: f64) -> f64 {
+    let r: f64 = a.rem_euclid(std.f64.TAU)
+    if r >= std.f64.TAU { 0.0 } else { r }
+}
+
+/// Expand `bb` with any step-and-repeat copies of a rectangle centered at `(cx, cy)`.
+@inline(always)
+priv fn expand_with_sr(
+    mut bb: BoundingBox,
+    cx: f64,
+    cy: f64,
+    hx: f64,
+    hy: f64,
+    rx: u32,
+    ry: u32,
+    sx: f64,
+    sy: f64,
+) {
+    bb.expand_rect(cx, cy, hx, hy)
+    if rx > 1u32 || ry > 1u32 {
+        let max_dx: f64 = (rx - 1u32).to_f64() * sx
+        let max_dy: f64 = (ry - 1u32).to_f64() * sy
+        bb.expand_rect(cx + max_dx, cy, hx, hy)
+        bb.expand_rect(cx, cy + max_dy, hx, hy)
+        bb.expand_rect(cx + max_dx, cy + max_dy, hx, hy)
+    }
+}
+
+/// Compute exact bounding box contribution of a `G02`/`G03` circular arc segment, including
+/// cardinal extrema (`0`, `pi/2`, `pi`, `3*pi/2`) crossed by the sweep.
+priv fn expand_circular_arc(
+    mut st: GraphicsState,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    ioff: f64,
+    joff: f64,
+    cw: bool,
+    hx: f64,
+    hy: f64,
+) {
+    expand_with_sr(mut st.bbox, x0, y0, hx, hy, st.sr_repeat_x, st.sr_repeat_y, st.sr_step_x, st.sr_step_y)
+    expand_with_sr(mut st.bbox, x1, y1, hx, hy, st.sr_repeat_x, st.sr_repeat_y, st.sr_step_x, st.sr_step_y)
+
+    let single_quad: bool = match st.quadrant {
+        .Some(.Single) => true,
+        _ => false,
+    }
+
+    let cx: f64 = x0 + ioff
+    let cy: f64 = y0 + joff
+    let found: bool = !single_quad
+
+    if single_quad {
+        // In G74 single-quadrant mode, I and J are non-negative magnitudes; test all 4 sign pairs.
+        let same_pt: bool = (x1 - x0).abs() <= 1e-9 && (y1 - y0).abs() <= 1e-9
+        if same_pt {
+            return
+        }
+        let abs_i: f64 = ioff.abs()
+        let abs_j: f64 = joff.abs()
+        let best_err: f64 = 1e30
+        let sx_arr: [f64; 4] = [1.0, 1.0, -1.0, -1.0]
+        let sy_arr: [f64; 4] = [1.0, -1.0, 1.0, -1.0]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let tcx: f64 = x0 + sx_arr[k] * abs_i
+            let tcy: f64 = y0 + sy_arr[k] * abs_j
+            let r0: f64 = std.f64.hypot(x0 - tcx, y0 - tcy)
+            let r1: f64 = std.f64.hypot(x1 - tcx, y1 - tcy)
+            if r0 > 1e-12 {
+                let a0: f64 = std.f64.atan2(y0 - tcy, x0 - tcx)
+                let a1: f64 = std.f64.atan2(y1 - tcy, x1 - tcx)
+                let sw: f64 = if cw { norm_angle_pos(a0 - a1) } else { norm_angle_pos(a1 - a0) }
+                let err: f64 = (r0 - r1).abs()
+                if sw <= std.f64.HALF_PI + 1e-6 && err < best_err {
+                    best_err = err
+                    cx = tcx
+                    cy = tcy
+                    found = true
+                }
+            }
+            k += 1u64
+        }
+    }
+
+    if !found {
+        return
+    }
+    let r: f64 = std.f64.hypot(x0 - cx, y0 - cy)
+    if r <= 1e-12 {
+        return
+    }
+    let a0: f64 = std.f64.atan2(y0 - cy, x0 - cx)
+    let a1: f64 = std.f64.atan2(y1 - cy, x1 - cx)
+    let is_full: bool = !single_quad && (x1 - x0).abs() <= 1e-9 && (y1 - y0).abs() <= 1e-9
+    let sweep: f64 = if is_full {
+        std.f64.TAU
+    } else if cw {
+        let s: f64 = norm_angle_pos(a0 - a1)
+        if s <= 1e-12 { std.f64.TAU } else { s }
+    } else {
+        let s: f64 = norm_angle_pos(a1 - a0)
+        if s <= 1e-12 { std.f64.TAU } else { s }
+    }
+
+    let cardinals: [f64; 4] = [0.0, std.f64.HALF_PI, std.f64.PI, 3.0 * std.f64.HALF_PI]
+    let start_n: f64 = norm_angle_pos(a0)
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let ang: f64 = cardinals[ci]
+        let delta: f64 = if cw {
+            norm_angle_pos(start_n - ang)
+        } else {
+            norm_angle_pos(ang - start_n)
+        }
+        if is_full || (delta > 0.0 && delta < sweep) {
+            let px: f64 = cx + r * ang.cos()
+            let py: f64 = cy + r * ang.sin()
+            expand_with_sr(
+                mut st.bbox,
+                px,
+                py,
+                hx,
+                hy,
+                st.sr_repeat_x,
+                st.sr_repeat_y,
+                st.sr_step_x,
+                st.sr_step_y,
+            )
+        }
+        ci += 1u64
+    }
+}
+
+/// Apply one zero-allocation `GerberEvent` to `st`, given the active aperture's half-extents
+/// `(ap_half_x, ap_half_y)` in file units (ignored during `G36..G37` region contours).
+pub fn GraphicsState.apply_event(
+    mut st: GraphicsState,
+    ev: GerberEvent,
+    ap_half_x: f64,
+    ap_half_y: f64,
+) {
+    match ev {
+        .FormatSpec(cf) => {
+            st.coord_format = .Some(cf)
+            st.coord_mode = cf.mode
+        }
+        .Units(u) => { st.units = .Some(u) }
+        .LegacyUnits(u) => { st.units = .Some(u) }
+        .LegacyCoordMode(cm) => { st.coord_mode = cm }
+        .Interpolation(m) => { st.interpolation = m }
+        .Quadrant(q) => { st.quadrant = .Some(q) }
+        .LoadPolarity(p) => { st.polarity = p }
+        .LoadMirroring(m) => { st.mirroring = m }
+        .LoadRotation(r) => { st.rotation_deg = r }
+        .LoadScaling(s) => { st.scaling = s }
+        .RegionBegin => {
+            st.in_region = true
+            st.region_count += 1u64
+        }
+        .RegionEnd => { st.in_region = false }
+        .ApertureBlockOpen(_) => { st.in_aperture_block = true }
+        .ApertureBlockClose => { st.in_aperture_block = false }
+        .StepRepeatOpen { repeat_x, repeat_y, step_x, step_y } => {
+            st.sr_repeat_x = repeat_x
+            st.sr_repeat_y = repeat_y
+            st.sr_step_x = step_x
+            st.sr_step_y = step_y
+        }
+        .StepRepeatClose => {
+            st.sr_repeat_x = 1u32
+            st.sr_repeat_y = 1u32
+            st.sr_step_x = 0.0
+            st.sr_step_y = 0.0
+        }
+        .SelectAperture(code) => { st.current_aperture = .Some(code) }
+        .Move { x, y } => {
+            let nx: i64 = match x {
+                .Some(v) => if st.coord_mode == .Incremental { st.current_x + v } else { v },
+                .None => st.current_x,
+            }
+            let ny: i64 = match y {
+                .Some(v) => if st.coord_mode == .Incremental { st.current_y + v } else { v },
+                .None => st.current_y,
+            }
+            st.current_x = nx
+            st.current_y = ny
+            st.has_position = true
+            st.move_count += 1u64
+        }
+        .Flash { x, y } => {
+            let nx: i64 = match x {
+                .Some(v) => if st.coord_mode == .Incremental { st.current_x + v } else { v },
+                .None => st.current_x,
+            }
+            let ny: i64 = match y {
+                .Some(v) => if st.coord_mode == .Incremental { st.current_y + v } else { v },
+                .None => st.current_y,
+            }
+            st.current_x = nx
+            st.current_y = ny
+            st.has_position = true
+            st.flash_count += 1u64
+            if !st.in_aperture_block {
+                let eff_hx: f64 = ap_half_x * st.scaling
+                let eff_hy: f64 = ap_half_y * st.scaling
+                expand_with_sr(
+                    mut st.bbox,
+                    coord_to_f64(nx),
+                    coord_to_f64(ny),
+                    eff_hx,
+                    eff_hy,
+                    st.sr_repeat_x,
+                    st.sr_repeat_y,
+                    st.sr_step_x,
+                    st.sr_step_y,
+                )
+            }
+        }
+        .Interpolate { x, y, i, j } => {
+            let x0: f64 = coord_to_f64(st.current_x)
+            let y0: f64 = coord_to_f64(st.current_y)
+            let nx: i64 = match x {
+                .Some(v) => if st.coord_mode == .Incremental { st.current_x + v } else { v },
+                .None => st.current_x,
+            }
+            let ny: i64 = match y {
+                .Some(v) => if st.coord_mode == .Incremental { st.current_y + v } else { v },
+                .None => st.current_y,
+            }
+            let x1: f64 = coord_to_f64(nx)
+            let y1: f64 = coord_to_f64(ny)
+            st.current_x = nx
+            st.current_y = ny
+            st.has_position = true
+            st.draw_count += 1u64
+
+            if !st.in_aperture_block {
+                let hx: f64 = if st.in_region { 0.0 } else { ap_half_x * st.scaling }
+                let hy: f64 = if st.in_region { 0.0 } else { ap_half_y * st.scaling }
+                match st.interpolation {
+                    .Linear => {
+                        expand_with_sr(mut st.bbox, x0, y0, hx, hy, st.sr_repeat_x, st.sr_repeat_y, st.sr_step_x, st.sr_step_y)
+                        expand_with_sr(mut st.bbox, x1, y1, hx, hy, st.sr_repeat_x, st.sr_repeat_y, st.sr_step_x, st.sr_step_y)
+                    }
+                    .ClockwiseCircular => {
+                        st.arc_count += 1u64
+                        let ioff: f64 = coord_to_f64(i ?? 0i64)
+                        let joff: f64 = coord_to_f64(j ?? 0i64)
+                        expand_circular_arc(mut st, x0, y0, x1, y1, ioff, joff, true, hx, hy)
+                    }
+                    .CounterclockwiseCircular => {
+                        st.arc_count += 1u64
+                        let ioff: f64 = coord_to_f64(i ?? 0i64)
+                        let joff: f64 = coord_to_f64(j ?? 0i64)
+                        expand_circular_arc(mut st, x0, y0, x1, y1, ioff, joff, false, hx, hy)
+                    }
+                }
+            }
+        }
+        _ => (),
+    }
+}
+
+/// Simulate an entire `GerberDoc` AST through the modal geometric state machine and return
+/// its final `GraphicsState` (including exact PCB bounding box with aperture half-extents).
+pub fn simulate_doc(doc: GerberDoc) -> GraphicsState {
+    let st: GraphicsState = GraphicsState.new()
+    let cur_hx: f64 = 0.0
+    let cur_hy: f64 = 0.0
+
+    let i: u64 = 0u64
+    let n: u64 = doc.commands.len()
+    while i < n {
+        let cmd: view GerberCommand = doc.commands[i]
+        match cmd {
+            .FormatSpec(cf) => st.apply_event(.FormatSpec(cf), cur_hx, cur_hy),
+            .Units(u) => st.apply_event(.Units(u), cur_hx, cur_hy),
+            .LegacyUnits(u) => st.apply_event(.LegacyUnits(u), cur_hx, cur_hy),
+            .LegacyCoordMode(cm) => st.apply_event(.LegacyCoordMode(cm), cur_hx, cur_hy),
+            .Interpolation(m) => st.apply_event(.Interpolation(m), cur_hx, cur_hy),
+            .Quadrant(q) => st.apply_event(.Quadrant(q), cur_hx, cur_hy),
+            .LoadPolarity(p) => st.apply_event(.LoadPolarity(p), cur_hx, cur_hy),
+            .LoadMirroring(m) => st.apply_event(.LoadMirroring(m), cur_hx, cur_hy),
+            .LoadRotation(r) => st.apply_event(.LoadRotation(r), cur_hx, cur_hy),
+            .LoadScaling(s) => st.apply_event(.LoadScaling(s), cur_hx, cur_hy),
+            .RegionBegin => st.apply_event(.RegionBegin, cur_hx, cur_hy),
+            .RegionEnd => st.apply_event(.RegionEnd, cur_hx, cur_hy),
+            .ApertureBlockOpen(c) => st.apply_event(.ApertureBlockOpen(c), cur_hx, cur_hy),
+            .ApertureBlockClose => st.apply_event(.ApertureBlockClose, cur_hx, cur_hy),
+            .StepRepeatOpen { repeat_x, repeat_y, step_x, step_y } => st.apply_event(
+                .StepRepeatOpen { repeat_x, repeat_y, step_x, step_y },
+                cur_hx,
+                cur_hy,
+            ),
+            .StepRepeatClose => st.apply_event(.StepRepeatClose, cur_hx, cur_hy),
+            .SelectAperture(code) => {
+                if doc.find_aperture_index(code) is .Some(idx) {
+                    let ext: (f64, f64) = aperture_half_extents(doc.apertures[idx].shape)
+                    cur_hx = ext.0
+                    cur_hy = ext.1
+                } else {
+                    cur_hx = 0.0
+                    cur_hy = 0.0
+                }
+                st.apply_event(.SelectAperture(code), cur_hx, cur_hy)
+            }
+            .Move { x, y } => st.apply_event(.Move { x, y }, cur_hx, cur_hy),
+            .Flash { x, y } => st.apply_event(.Flash { x, y }, cur_hx, cur_hy),
+            .Interpolate { x, y, i: io, j: jo } => st.apply_event(
+                .Interpolate { x, y, i: io, j: jo },
+                cur_hx,
+                cur_hy,
+            ),
+            _ => (),
+        }
+        i += 1u64
+    }
+    st
+}
+
+/// Zero-allocation streaming PCB geometry & bounding-box computation directly over `[u8]`.
+/// Supports up to 64 active aperture extents on the stack (`@budget(max_heap_allocs: 0)` provable).
+pub fn simulate_bytes_zero_alloc(src: [u8]) -> GraphicsState fails { GerberError } {
+    let st: GraphicsState = GraphicsState.new()
+    let table: [ApertureExtent; 64] = [ApertureExtent { code: 0i32, half_x: 0.0, half_y: 0.0 }; 64]
+    let tlen: u64 = 0u64
+    let cur_hx: f64 = 0.0
+    let cur_hy: f64 = 0.0
+
+    let it: GerberCommandIter = GerberCommandIter.new(src)
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        match ev {
+            .ApertureDef(av) => {
+                if tlen < 64u64 {
+                    let ext: (f64, f64) = aperture_view_half_extents(av.shape)
+                    table[tlen] = ApertureExtent { code: av.code, half_x: ext.0, half_y: ext.1 }
+                    tlen += 1u64
+                }
+            }
+            .SelectAperture(code) => {
+                cur_hx = 0.0
+                cur_hy = 0.0
+                let k: u64 = 0u64
+                while k < tlen {
+                    if table[k].code == code {
+                        cur_hx = table[k].half_x
+                        cur_hy = table[k].half_y
+                        break
+                    }
+                    k += 1u64
+                }
+                st.apply_event(ev, cur_hx, cur_hy)
+            }
+            _ => st.apply_event(ev, cur_hx, cur_hy),
+        }
+    }
+    st
+}

@@ -1,0 +1,195 @@
+/// Zero-allocation error taxonomy (`GerberError`) and exact fixed-decimal / slice
+/// utilities shared across the RS-274X / Gerber X2/X3 streaming lexer, parser,
+/// modal geometric state machine, and serializer.
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation iterators and
+/// `@budget(max_heap_allocs: 0)` callers stay heap-free on both success and error paths.
+namespace gerber_pcb
+
+/// All recoverable parsing, validation, evaluation, and writing errors for Gerber files.
+@derive(Copy, Eq, Show)
+pub enum GerberError {
+    /// Input ended unexpectedly while parsing a command or parameter.
+    UnexpectedEof { pub offset: u64 }
+    /// Function code command did not end with `*`.
+    UnterminatedCommand { pub offset: u64, pub line: u32 }
+    /// Extended command (`%...*%`) did not end with `*%`.
+    UnterminatedExtended { pub offset: u64, pub line: u32 }
+    /// Unrecognized or syntactically invalid Gerber command.
+    UnknownCommand { pub offset: u64, pub line: u32 }
+    /// Malformed `%FS...*%` coordinate format specification.
+    InvalidFormatSpec { pub offset: u64, pub line: u32 }
+    /// More than one `%FS...*%` format specification appeared in the same document.
+    DuplicateFormatSpec { pub offset: u64, pub line: u32 }
+    /// Coordinate operation (`D01`/`D02`/`D03`) appeared before `%FS...*%`.
+    OperationBeforeFormatSpec { pub offset: u64, pub line: u32 }
+    /// Unrecognized unit code in `%MO...*%` (expected `MM` or `IN`).
+    InvalidUnit { pub offset: u64, pub line: u32 }
+    /// More than one `%MO...*%` unit declaration appeared in the same document.
+    DuplicateUnit { pub offset: u64, pub line: u32 }
+    /// Aperture code was not an integer `>= 10`.
+    InvalidApertureCode { pub offset: u64, pub line: u32 }
+    /// Aperture code was already defined earlier in the same document.
+    DuplicateAperture { pub code: i32, pub offset: u64, pub line: u32 }
+    /// Malformed `%AD...*%` aperture definition or wrong modifier count.
+    InvalidApertureDef { pub offset: u64, pub line: u32 }
+    /// Malformed `%AM...*%` aperture macro or unsupported primitive parameter count.
+    InvalidMacroDef { pub offset: u64, pub line: u32 }
+    /// Malformed arithmetic expression, division by zero, or excessive nesting in macro expression.
+    InvalidMacroExpr { pub offset: u64 }
+    /// Malformed coordinate integer in `X`/`Y`/`I`/`J` word.
+    InvalidCoordinate { pub offset: u64, pub line: u32 }
+    /// Coordinate magnitude exceeded the integer/decimal digits declared by `%FS`.
+    CoordinateOutOfRange { pub offset: u64, pub line: u32 }
+    /// Coordinate data without an operation code appeared when modal `D01` was not active.
+    CoordinateWithoutOperation { pub offset: u64, pub line: u32 }
+    /// Unrecognized polarity in `%LP...*%` (expected `D` or `C`).
+    InvalidPolarity { pub offset: u64, pub line: u32 }
+    /// Unrecognized mirroring in `%LM...*%` (expected `N`, `X`, `Y`, or `XY`).
+    InvalidMirroring { pub offset: u64, pub line: u32 }
+    /// Malformed angle in `%LR...*%`.
+    InvalidRotation { pub offset: u64, pub line: u32 }
+    /// Malformed or non-positive scale factor in `%LS...*%`.
+    InvalidScaling { pub offset: u64, pub line: u32 }
+    /// Malformed `%SR...*%` step-and-repeat command.
+    InvalidStepRepeat { pub offset: u64, pub line: u32 }
+    /// Malformed `%AB...*%` aperture block command.
+    InvalidApertureBlock { pub offset: u64, pub line: u32 }
+    /// Malformed `%TF`/`%TA`/`%TO`/`%TD` Gerber X2 attribute command.
+    InvalidAttribute { pub offset: u64, pub line: u32 }
+    /// Malformed deprecated image parameter (`%IN`, `%IP`, `%IR`, `%MI`, `%OF`, `%SF`, `%AS`).
+    InvalidImageParam { pub offset: u64, pub line: u32 }
+    /// Malformed integer or decimal numeric literal.
+    InvalidNumber { pub offset: u64, pub line: u32 }
+    /// Invalid UTF-8 byte sequence while materializing an owned string.
+    InvalidUtf8 { pub offset: u64 }
+    /// Document did not end with `M02*` (End of File).
+    MissingEndOfFile
+    /// Checked integer arithmetic overflowed representable bounds.
+    IntegerOverflow
+    /// Writer received an invalid configuration or out-of-range coordinate/parameter.
+    InvalidWriterInput
+}
+
+/// Fixed-point nano-unit scale factor (`10^6`, 6 decimal places matching `gerber-types` `CoordinateNumber`).
+pub const COORD_NANO_SCALE: i64 = 1_000_000i64
+
+/// Fixed-point nano-unit scale as `f64`.
+pub const COORD_NANO_SCALE_F64: f64 = 1_000_000.0
+
+/// Exact integer power of ten `10^exp` for `0 <= exp <= 12`.
+@inline(always)
+pub fn pow10_i64(exp: u8) -> i64 {
+    match exp {
+        0u8 => 1i64,
+        1u8 => 10i64,
+        2u8 => 100i64,
+        3u8 => 1_000i64,
+        4u8 => 10_000i64,
+        5u8 => 100_000i64,
+        6u8 => 1_000_000i64,
+        7u8 => 10_000_000i64,
+        8u8 => 100_000_000i64,
+        9u8 => 1_000_000_000i64,
+        10u8 => 10_000_000_000i64,
+        11u8 => 100_000_000_000i64,
+        12u8 => 1_000_000_000_000i64,
+        _ => 1_000_000_000_000i64,
+    }
+}
+
+/// Convert an exact 6-decimal nano-unit coordinate (`i64`) to `f64` in file units (`mm` or `in`).
+@inline(always)
+pub fn coord_to_f64(nano: i64) -> f64 {
+    nano.to_f64() / COORD_NANO_SCALE_F64
+}
+
+/// Convert a finite `f64` in file units (`mm` or `in`) to an exact 6-decimal nano-unit `i64`.
+pub fn f64_to_coord_nano(val: f64) -> i64 fails { GerberError } {
+    if !val.is_finite() {
+        fail .InvalidWriterInput
+    }
+    let scaled: f64 = val * COORD_NANO_SCALE_F64
+    if scaled >= 9_000_000_000_000.0 || scaled <= -9_000_000_000_000.0 {
+        fail .IntegerOverflow
+    }
+    let rounded: f64 = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+    rounded.to_i64()
+}
+
+/// Checked `i64` multiplication returning `GerberError.IntegerOverflow` on overflow.
+@inline(always)
+pub fn checked_mul_i64(a: i64, b: i64) -> i64 fails { GerberError } {
+    if a == 0i64 || b == 0i64 {
+        return 0i64
+    }
+    if a == std.i64.MIN && b == -1i64 {
+        fail .IntegerOverflow
+    }
+    if b == std.i64.MIN && a == -1i64 {
+        fail .IntegerOverflow
+    }
+    let abs_a: u64 = if a < 0i64 {
+        if a == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - a).to_u64() }
+    } else {
+        a.to_u64()
+    }
+    let abs_b: u64 = if b < 0i64 {
+        if b == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - b).to_u64() }
+    } else {
+        b.to_u64()
+    }
+    let neg: bool = (a < 0i64) != (b < 0i64)
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    if abs_a > limit / abs_b {
+        fail .IntegerOverflow
+    }
+    let prod: u64 = abs_a * abs_b
+    if neg {
+        if prod == 9223372036854775808u64 {
+            return std.i64.MIN
+        }
+        return 0i64 - prod.to_i64()
+    }
+    prod.to_i64()
+}
+
+/// Zero-allocation exact byte slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Convert an ASCII uppercase byte to lowercase; all other bytes are returned unchanged.
+@inline(always)
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Zero-allocation ASCII case-insensitive byte slice equality.
+@inline(always)
+pub fn slice_eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

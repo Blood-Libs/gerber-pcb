@@ -1,0 +1,744 @@
+/// Canonical RS-274X / Gerber X2/X3 serializer (`GerberWriter` and `write_gerber`).
+///
+/// Emits spec-compliant Gerber X2 files (`%FSLAX...*%`, `%MOMM*%`, `%TF.*%`, `%TA.*%`,
+/// `%TO.*%`, `%TD.*%`, `%AM...*%`, `%ADD...*%`, `%LPD*%`/`%LPC*%`, `G01`/`G02`/`G03`/
+/// `G36`/`G37`/`G74`/`G75`, `D01`/`D02`/`D03`/`D10+`, `M02*`) that round-trip cleanly
+/// through both `gerber_pcb` and Rust `gerber_parser 0.5.0`.
+namespace gerber_pcb
+
+priv fn push_f64_clean(mut out: std.bytes.Bytes, x: f64) fails { GerberError } {
+    if !x.is_finite() {
+        fail .InvalidWriterInput
+    }
+    // Canonicalize -0.0 to 0.0
+    let v: f64 = if x == 0.0 { 0.0 } else { x }
+    let tmp: str = ""
+    std.text.push_f64_shortest_compact(mut tmp, v)
+    out.push_str(tmp)
+}
+
+priv fn push_macro_val(mut out: std.bytes.Bytes, v: MacroVal) fails { GerberError } {
+    match v {
+        .Value(x) => push_f64_clean(mut out, x)?,
+        .Variable(n) => {
+            out.push_byte(36u8)
+            out.push_u64(n.to_u64())
+        }
+        .Expr(s) => out.push_str(s),
+    }
+}
+
+priv fn push_macro_bool(mut out: std.bytes.Bytes, b: MacroBool) {
+    match b {
+        .Value(flag) => out.push_byte(if flag { 49u8 } else { 48u8 }),
+        .Variable(n) => {
+            out.push_byte(36u8)
+            out.push_u64(n.to_u64())
+        }
+        .Expr(s) => out.push_str(s),
+    }
+}
+
+priv fn push_macro_int(mut out: std.bytes.Bytes, iv: MacroInt) {
+    match iv {
+        .Value(n) => out.push_u64(n.to_u64()),
+        .Variable(n) => {
+            out.push_byte(36u8)
+            out.push_u64(n.to_u64())
+        }
+        .Expr(s) => out.push_str(s),
+    }
+}
+
+/// Format an exact `10^-6` nano-unit coordinate (`i64`) according to `cf` (Leading or Trailing zero omission).
+pub fn push_coord_nano(
+    mut out: std.bytes.Bytes,
+    nano: i64,
+    is_y: bool,
+    cf: CoordFormat,
+) fails { GerberError } {
+    if !cf.is_valid() {
+        fail .InvalidWriterInput
+    }
+    let int_digits: u8 = if is_y { cf.y_int } else { cf.x_int }
+    let dec_digits: u8 = if is_y { cf.y_dec } else { cf.x_dec }
+    let max_limit: i64 = pow10_i64(int_digits + 6u8)
+    let neg: bool = nano < 0i64
+    let abs_nano: i64 = if neg {
+        if nano == std.i64.MIN { fail .IntegerOverflow }
+        0i64 - nano
+    } else {
+        nano
+    }
+    if abs_nano >= max_limit {
+        fail .InvalidWriterInput
+    }
+    if abs_nano == 0i64 {
+        out.push_byte(48u8)
+        return
+    }
+
+    // Round from 6 decimal places down to `dec_digits` using half-away-from-zero.
+    let drop_dec: u8 = 6u8 - dec_digits
+    let raw_mag: i64 = if drop_dec > 0u8 {
+        let div: i64 = pow10_i64(drop_dec)
+        (abs_nano + div / 2i64) / div
+    } else {
+        abs_nano
+    }
+    if raw_mag >= pow10_i64(int_digits + dec_digits) {
+        fail .InvalidWriterInput
+    }
+    if raw_mag == 0i64 {
+        out.push_byte(48u8)
+        return
+    }
+
+    if neg {
+        out.push_byte(45u8)
+    }
+
+    if cf.zero_omission == .Leading {
+        out.push_u64(raw_mag.to_u64())
+        return
+    }
+
+    // Trailing zero omission: fixed width `int_digits + dec_digits`, trim trailing `'0'`s.
+    let width: u64 = (int_digits + dec_digits).to_u64()
+    let digits: [u8; 16] = [48u8; 16]
+    let tmp: u64 = raw_mag.to_u64()
+    let idx: u64 = width
+    while idx > 0u64 {
+        idx -= 1u64
+        digits[idx] = (48u64 + (tmp % 10u64)).to_u8()
+        tmp = tmp / 10u64
+    }
+    let end: u64 = width
+    while end > 1u64 && digits[end - 1u64] == 48u8 {
+        end -= 1u64
+    }
+    let k: u64 = 0u64
+    while k < end {
+        out.push_byte(digits[k])
+        k += 1u64
+    }
+}
+
+/// Stateful canonical Gerber X2 writer backed by `std.bytes.Bytes`.
+pub struct GerberWriter {
+    pub buf: std.bytes.Bytes
+    pub format: CoordFormat
+}
+
+/// Create a new `GerberWriter` configured with `format` (e.g. `CoordFormat.default_mm()`).
+pub fn GerberWriter.new(format: CoordFormat) -> GerberWriter {
+    GerberWriter { buf: std.bytes.Bytes.new(), format }
+}
+
+/// Create a new `GerberWriter` with preallocated output buffer capacity.
+pub fn GerberWriter.with_capacity(format: CoordFormat, cap: u64) -> GerberWriter {
+    GerberWriter { buf: std.bytes.Bytes.with_capacity(cap), format }
+}
+
+/// Emit `%FS[LT][AI]X<xi><xd>Y<yi><yd>*%\n` and update the writer's active `CoordFormat`.
+pub fn GerberWriter.write_format_spec(mut w: GerberWriter, cf: CoordFormat) fails { GerberError } {
+    if !cf.is_valid() {
+        fail .InvalidWriterInput
+    }
+    w.format = cf
+    w.buf.push_str("%FS")
+    w.buf.push_byte(match cf.zero_omission { .Leading => 76u8, .Trailing => 84u8 })
+    w.buf.push_byte(match cf.mode { .Absolute => 65u8, .Incremental => 73u8 })
+    w.buf.push_byte(88u8)
+    w.buf.push_byte(48u8 + cf.x_int)
+    w.buf.push_byte(48u8 + cf.x_dec)
+    w.buf.push_byte(89u8)
+    w.buf.push_byte(48u8 + cf.y_int)
+    w.buf.push_byte(48u8 + cf.y_dec)
+    w.buf.push_str("*%\n")
+}
+
+/// Emit `%MOMM*%\n` or `%MOIN*%\n`.
+pub fn GerberWriter.write_units(mut w: GerberWriter, unit: Unit) {
+    match unit {
+        .Millimeters => w.buf.push_str("%MOMM*%\n"),
+        .Inches => w.buf.push_str("%MOIN*%\n"),
+    }
+}
+
+/// Emit a Gerber X2 attribute (`%TF`, `%TA`, or `%TO`).
+pub fn GerberWriter.write_attr(mut w: GerberWriter, ns: AttrNamespace, name: str, values: Vec<str>) {
+    match ns {
+        .File => w.buf.push_str("%TF"),
+        .Aperture => w.buf.push_str("%TA"),
+        .Object => w.buf.push_str("%TO"),
+    }
+    w.buf.push_str(name)
+    let i: u64 = 0u64
+    let n: u64 = values.len()
+    while i < n {
+        w.buf.push_byte(44u8)
+        w.buf.push_str(values[i])
+        i += 1u64
+    }
+    w.buf.push_str("*%\n")
+}
+
+/// Emit `%TD*%\n` (delete all) or `%TD<name>*%\n`.
+pub fn GerberWriter.write_delete_attr(mut w: GerberWriter, name: Option<str>) {
+    w.buf.push_str("%TD")
+    if name is .Some(s) {
+        w.buf.push_str(s)
+    }
+    w.buf.push_str("*%\n")
+}
+
+/// Emit `%ADD<code><shape>*%\n`.
+pub fn GerberWriter.write_aperture_def(mut w: GerberWriter, def: ApertureDef) fails { GerberError } {
+    if def.code < 10i32 {
+        fail .InvalidWriterInput
+    }
+    w.buf.push_str("%ADD")
+    w.buf.push_i64(def.code.to_i64())
+    match def.shape {
+        .Circle { diameter, hole_diameter } => {
+            w.buf.push_str("C,")
+            push_f64_clean(mut w.buf, diameter)?
+            if hole_diameter is .Some(h) {
+                w.buf.push_byte(88u8)
+                push_f64_clean(mut w.buf, h)?
+            }
+        }
+        .Rectangle { x, y, hole_diameter } => {
+            w.buf.push_str("R,")
+            push_f64_clean(mut w.buf, x)?
+            w.buf.push_byte(88u8)
+            push_f64_clean(mut w.buf, y)?
+            if hole_diameter is .Some(h) {
+                w.buf.push_byte(88u8)
+                push_f64_clean(mut w.buf, h)?
+            }
+        }
+        .Obround { x, y, hole_diameter } => {
+            w.buf.push_str("O,")
+            push_f64_clean(mut w.buf, x)?
+            w.buf.push_byte(88u8)
+            push_f64_clean(mut w.buf, y)?
+            if hole_diameter is .Some(h) {
+                w.buf.push_byte(88u8)
+                push_f64_clean(mut w.buf, h)?
+            }
+        }
+        .Polygon { diameter, vertices, rotation, hole_diameter } => {
+            if vertices < 3u8 || vertices > 12u8 {
+                fail .InvalidWriterInput
+            }
+            w.buf.push_str("P,")
+            push_f64_clean(mut w.buf, diameter)?
+            w.buf.push_byte(88u8)
+            w.buf.push_u64(vertices.to_u64())
+            match (rotation, hole_diameter) {
+                (.Some(r), .Some(h)) => {
+                    w.buf.push_byte(88u8)
+                    push_f64_clean(mut w.buf, r)?
+                    w.buf.push_byte(88u8)
+                    push_f64_clean(mut w.buf, h)?
+                }
+                (.Some(r), .None) => {
+                    w.buf.push_byte(88u8)
+                    push_f64_clean(mut w.buf, r)?
+                }
+                (.None, .Some(h)) => {
+                    w.buf.push_str("X0X")
+                    push_f64_clean(mut w.buf, h)?
+                }
+                (.None, .None) => (),
+            }
+        }
+        .Macro { name, params } => {
+            w.buf.push_str(name)
+            if !params.is_empty() {
+                w.buf.push_byte(44u8)
+                let i: u64 = 0u64
+                let n: u64 = params.len()
+                while i < n {
+                    if i > 0u64 {
+                        w.buf.push_byte(88u8)
+                    }
+                    push_macro_val(mut w.buf, params[i])?
+                    i += 1u64
+                }
+            }
+        }
+    }
+    w.buf.push_str("*%\n")
+}
+
+/// Emit `%AM<name>*\n<primitives...>*%\n`.
+pub fn GerberWriter.write_aperture_macro(mut w: GerberWriter, m: ApertureMacro) fails { GerberError } {
+    if m.primitives.is_empty() {
+        fail .InvalidWriterInput
+    }
+    w.buf.push_str("%AM")
+    w.buf.push_str(m.name)
+    w.buf.push_str("*\n")
+    let i: u64 = 0u64
+    let n: u64 = m.primitives.len()
+    while i < n {
+        if i > 0u64 {
+            w.buf.push_byte(10u8)
+        }
+        let prim: view MacroPrimitive = m.primitives[i]
+        match prim {
+            .Comment(text) => {
+                w.buf.push_str("0 ")
+                w.buf.push_str(text)
+                w.buf.push_byte(42u8)
+            }
+            .VarDef { index, expr } => {
+                w.buf.push_byte(36u8)
+                w.buf.push_u64(index.to_u64())
+                w.buf.push_byte(61u8)
+                w.buf.push_str(expr)
+                w.buf.push_byte(42u8)
+            }
+            .Circle { exposure, diameter, center_x, center_y, rotation } => {
+                w.buf.push_str("1,")
+                push_macro_bool(mut w.buf, exposure)
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, diameter)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, center_x)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, center_y)?
+                if rotation is .Some(r) {
+                    w.buf.push_byte(44u8)
+                    push_macro_val(mut w.buf, r)?
+                }
+                w.buf.push_byte(42u8)
+            }
+            .Outline { exposure, points, rotation } => {
+                if points.len() < 2u64 {
+                    fail .InvalidWriterInput
+                }
+                w.buf.push_str("4,")
+                push_macro_bool(mut w.buf, exposure)
+                w.buf.push_byte(44u8)
+                w.buf.push_u64(points.len() - 1u64)
+                let pi: u64 = 0u64
+                while pi < points.len() {
+                    w.buf.push_byte(44u8)
+                    push_macro_val(mut w.buf, points[pi].0)?
+                    w.buf.push_byte(44u8)
+                    push_macro_val(mut w.buf, points[pi].1)?
+                    pi += 1u64
+                }
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, rotation)?
+                w.buf.push_byte(42u8)
+            }
+            .Polygon { exposure, vertices, center_x, center_y, diameter, rotation } => {
+                w.buf.push_str("5,")
+                push_macro_bool(mut w.buf, exposure)
+                w.buf.push_byte(44u8)
+                push_macro_int(mut w.buf, vertices)
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, center_x)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, center_y)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, diameter)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, rotation)?
+                w.buf.push_byte(42u8)
+            }
+            .Moire {
+                center_x,
+                center_y,
+                outer_diameter,
+                ring_thickness,
+                gap,
+                max_rings,
+                crosshair_thickness,
+                crosshair_length,
+                rotation,
+            } => {
+                w.buf.push_str("6,")
+                push_macro_val(mut w.buf, center_x)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, center_y)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, outer_diameter)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, ring_thickness)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, gap)?
+                w.buf.push_byte(44u8)
+                w.buf.push_u64(max_rings.to_u64())
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, crosshair_thickness)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, crosshair_length)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, rotation)?
+                w.buf.push_byte(42u8)
+            }
+            .Thermal { center_x, center_y, outer_diameter, inner_diameter, gap, rotation } => {
+                w.buf.push_str("7,")
+                push_macro_val(mut w.buf, center_x)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, center_y)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, outer_diameter)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, inner_diameter)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, gap)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, rotation)?
+                w.buf.push_byte(42u8)
+            }
+            .VectorLine { exposure, width, start_x, start_y, end_x, end_y, rotation } => {
+                w.buf.push_str("20,")
+                push_macro_bool(mut w.buf, exposure)
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, width)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, start_x)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, start_y)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, end_x)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, end_y)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, rotation)?
+                w.buf.push_byte(42u8)
+            }
+            .CenterLine { exposure, width, height, center_x, center_y, rotation } => {
+                w.buf.push_str("21,")
+                push_macro_bool(mut w.buf, exposure)
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, width)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, height)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, center_x)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, center_y)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, rotation)?
+                w.buf.push_byte(42u8)
+            }
+            .LowerLeftLine { exposure, width, height, lower_left_x, lower_left_y, rotation } => {
+                w.buf.push_str("22,")
+                push_macro_bool(mut w.buf, exposure)
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, width)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, height)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, lower_left_x)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, lower_left_y)?
+                w.buf.push_byte(44u8)
+                push_macro_val(mut w.buf, rotation)?
+                w.buf.push_byte(42u8)
+            }
+        }
+        i += 1u64
+    }
+    w.buf.push_str("%\n")
+}
+
+/// Emit `%LPD*%\n` or `%LPC*%\n`.
+pub fn GerberWriter.write_polarity(mut w: GerberWriter, pol: Polarity) {
+    match pol {
+        .Dark => w.buf.push_str("%LPD*%\n"),
+        .Clear => w.buf.push_str("%LPC*%\n"),
+    }
+}
+
+/// Emit `%LM(N|X|Y|XY)*%\n`.
+pub fn GerberWriter.write_mirroring(mut w: GerberWriter, mir: Mirroring) {
+    match mir {
+        .None => w.buf.push_str("%LMN*%\n"),
+        .X => w.buf.push_str("%LMX*%\n"),
+        .Y => w.buf.push_str("%LMY*%\n"),
+        .XY => w.buf.push_str("%LMXY*%\n"),
+    }
+}
+
+/// Emit `%LR<angle>*%\n`.
+pub fn GerberWriter.write_rotation(mut w: GerberWriter, deg: f64) fails { GerberError } {
+    w.buf.push_str("%LR")
+    push_f64_clean(mut w.buf, deg)?
+    w.buf.push_str("*%\n")
+}
+
+/// Emit `%LS<scale>*%\n` (`scale > 0.0`).
+pub fn GerberWriter.write_scaling(mut w: GerberWriter, scale: f64) fails { GerberError } {
+    if !(scale > 0.0) || !scale.is_finite() {
+        fail .InvalidWriterInput
+    }
+    w.buf.push_str("%LS")
+    push_f64_clean(mut w.buf, scale)?
+    w.buf.push_str("*%\n")
+}
+
+/// Emit `%SRX<rx>Y<ry>I<sx>J<sy>*%\n`.
+pub fn GerberWriter.write_step_repeat_open(
+    mut w: GerberWriter,
+    repeat_x: u32,
+    repeat_y: u32,
+    step_x: f64,
+    step_y: f64,
+) fails { GerberError } {
+    if repeat_x == 0u32 || repeat_y == 0u32 {
+        fail .InvalidWriterInput
+    }
+    w.buf.push_str("%SRX")
+    w.buf.push_u64(repeat_x.to_u64())
+    w.buf.push_byte(89u8)
+    w.buf.push_u64(repeat_y.to_u64())
+    w.buf.push_byte(73u8)
+    push_f64_clean(mut w.buf, step_x)?
+    w.buf.push_byte(74u8)
+    push_f64_clean(mut w.buf, step_y)?
+    w.buf.push_str("*%\n")
+}
+
+/// Emit `%SR*%\n`.
+pub fn GerberWriter.write_step_repeat_close(mut w: GerberWriter) {
+    w.buf.push_str("%SR*%\n")
+}
+
+/// Emit `%ABD<code>*%\n` (standard RS-274X / X2 aperture block syntax, readable by `gerber_parser 0.5.0`).
+pub fn GerberWriter.write_aperture_block_open(mut w: GerberWriter, code: i32) fails { GerberError } {
+    if code < 10i32 {
+        fail .InvalidWriterInput
+    }
+    w.buf.push_str("%ABD")
+    w.buf.push_i64(code.to_i64())
+    w.buf.push_str("*%\n")
+}
+
+/// Emit `%AB*%\n`.
+pub fn GerberWriter.write_aperture_block_close(mut w: GerberWriter) {
+    w.buf.push_str("%AB*%\n")
+}
+
+/// Emit `G01*\n`, `G02*\n`, or `G03*\n`.
+pub fn GerberWriter.write_interpolation(mut w: GerberWriter, mode: InterpolationMode) {
+    match mode {
+        .Linear => w.buf.push_str("G01*\n"),
+        .ClockwiseCircular => w.buf.push_str("G02*\n"),
+        .CounterclockwiseCircular => w.buf.push_str("G03*\n"),
+    }
+}
+
+/// Emit `G74*\n` or `G75*\n`.
+pub fn GerberWriter.write_quadrant(mut w: GerberWriter, q: QuadrantMode) {
+    match q {
+        .Single => w.buf.push_str("G74*\n"),
+        .Multi => w.buf.push_str("G75*\n"),
+    }
+}
+
+/// Emit `G04 <text>*\n` (or `G04 #@! <text>*\n` when `is_standard == true`).
+pub fn GerberWriter.write_comment(mut w: GerberWriter, text: str, is_standard: bool) {
+    if is_standard {
+        w.buf.push_str("G04 #@! ")
+    } else {
+        w.buf.push_str("G04 ")
+    }
+    w.buf.push_str(text)
+    w.buf.push_str("*\n")
+}
+
+/// Emit `G36*\n` (Begin Region).
+pub fn GerberWriter.write_region_begin(mut w: GerberWriter) {
+    w.buf.push_str("G36*\n")
+}
+
+/// Emit `G37*\n` (End Region).
+pub fn GerberWriter.write_region_end(mut w: GerberWriter) {
+    w.buf.push_str("G37*\n")
+}
+
+/// Emit `D<code>*\n` (`code >= 10`).
+pub fn GerberWriter.write_select_aperture(mut w: GerberWriter, code: i32) fails { GerberError } {
+    if code < 10i32 {
+        fail .InvalidWriterInput
+    }
+    w.buf.push_byte(68u8)
+    w.buf.push_i64(code.to_i64())
+    w.buf.push_str("*\n")
+}
+
+/// Emit `[X<x>][Y<y>][I<i>][J<j>]D01*\n` using exact `10^-6` nano-unit coordinates.
+pub fn GerberWriter.write_interpolate(
+    mut w: GerberWriter,
+    x: Option<i64>,
+    y: Option<i64>,
+    i: Option<i64>,
+    j: Option<i64>,
+) fails { GerberError } {
+    if x is .Some(xv) {
+        w.buf.push_byte(88u8)
+        push_coord_nano(mut w.buf, xv, false, w.format)?
+    }
+    if y is .Some(yv) {
+        w.buf.push_byte(89u8)
+        push_coord_nano(mut w.buf, yv, true, w.format)?
+    }
+    if i is .Some(iv) {
+        w.buf.push_byte(73u8)
+        push_coord_nano(mut w.buf, iv, false, w.format)?
+    }
+    if j is .Some(jv) {
+        w.buf.push_byte(74u8)
+        push_coord_nano(mut w.buf, jv, true, w.format)?
+    }
+    w.buf.push_str("D01*\n")
+}
+
+/// Emit `[X<x>][Y<y>]D02*\n` using exact `10^-6` nano-unit coordinates.
+pub fn GerberWriter.write_move(
+    mut w: GerberWriter,
+    x: Option<i64>,
+    y: Option<i64>,
+) fails { GerberError } {
+    if x is .Some(xv) {
+        w.buf.push_byte(88u8)
+        push_coord_nano(mut w.buf, xv, false, w.format)?
+    }
+    if y is .Some(yv) {
+        w.buf.push_byte(89u8)
+        push_coord_nano(mut w.buf, yv, true, w.format)?
+    }
+    w.buf.push_str("D02*\n")
+}
+
+/// Emit `[X<x>][Y<y>]D03*\n` using exact `10^-6` nano-unit coordinates.
+pub fn GerberWriter.write_flash(
+    mut w: GerberWriter,
+    x: Option<i64>,
+    y: Option<i64>,
+) fails { GerberError } {
+    if x is .Some(xv) {
+        w.buf.push_byte(88u8)
+        push_coord_nano(mut w.buf, xv, false, w.format)?
+    }
+    if y is .Some(yv) {
+        w.buf.push_byte(89u8)
+        push_coord_nano(mut w.buf, yv, true, w.format)?
+    }
+    w.buf.push_str("D03*\n")
+}
+
+/// Emit `M02*\n` (End of File).
+pub fn GerberWriter.write_eof(mut w: GerberWriter) {
+    w.buf.push_str("M02*\n")
+}
+
+/// Consume the writer and return the serialized Gerber X2 bytes.
+pub fn GerberWriter.finish(move w: GerberWriter) -> Vec<u8> {
+    w.buf.into_vec()
+}
+
+/// Borrow the serialized bytes without consuming the writer.
+pub fn GerberWriter.view_bytes(w: GerberWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Serialize a complete `GerberDoc` AST into canonical Gerber X2 bytes.
+pub fn write_gerber(doc: GerberDoc) -> Vec<u8> fails { GerberError } {
+    let init_cf: CoordFormat = doc.format_spec ?? CoordFormat.default_mm()
+    let w: GerberWriter = GerberWriter.with_capacity(init_cf, doc.commands.len() * 24u64 + 256u64)
+    let i: u64 = 0u64
+    let n: u64 = doc.commands.len()
+    while i < n {
+        let cmd: view GerberCommand = doc.commands[i]
+        match cmd {
+            .FormatSpec(cf) => w.write_format_spec(cf)?,
+            .Units(u) => w.write_units(u),
+            .ApertureDef(ad) => w.write_aperture_def(ad)?,
+            .ApertureMacro(am) => w.write_aperture_macro(am)?,
+            .LoadPolarity(p) => w.write_polarity(p),
+            .LoadMirroring(m) => w.write_mirroring(m),
+            .LoadRotation(r) => w.write_rotation(r)?,
+            .LoadScaling(s) => w.write_scaling(s)?,
+            .StepRepeatOpen { repeat_x, repeat_y, step_x, step_y } => {
+                w.write_step_repeat_open(repeat_x, repeat_y, step_x, step_y)?
+            }
+            .StepRepeatClose => w.write_step_repeat_close(),
+            .ApertureBlockOpen(c) => w.write_aperture_block_open(c)?,
+            .ApertureBlockClose => w.write_aperture_block_close(),
+            .FileAttr(a) => w.write_attr(.File, a.name, a.values),
+            .ApertureAttr(a) => w.write_attr(.Aperture, a.name, a.values),
+            .ObjectAttr(a) => w.write_attr(.Object, a.name, a.values),
+            .DeleteAttr(opt) => w.write_delete_attr(opt),
+            .ImageName(name) => {
+                w.buf.push_str("%IN")
+                w.buf.push_str(name)
+                w.buf.push_str("*%\n")
+            }
+            .ImagePolarity(ip) => match ip {
+                .Positive => w.buf.push_str("%IPPOS*%\n"),
+                .Negative => w.buf.push_str("%IPNEG*%\n"),
+            },
+            .ImageMirroring(im) => match im {
+                .None => w.buf.push_str("%MIA0B0*%\n"),
+                .A => w.buf.push_str("%MIA1B0*%\n"),
+                .B => w.buf.push_str("%MIA0B1*%\n"),
+                .AB => w.buf.push_str("%MIA1B1*%\n"),
+            },
+            .ImageRotation(ir) => match ir {
+                .Deg0 => w.buf.push_str("%IR0*%\n"),
+                .Deg90 => w.buf.push_str("%IR90*%\n"),
+                .Deg180 => w.buf.push_str("%IR180*%\n"),
+                .Deg270 => w.buf.push_str("%IR270*%\n"),
+            },
+            .ImageOffset { a, b } => {
+                w.buf.push_str("%OFA")
+                push_f64_clean(mut w.buf, a)?
+                w.buf.push_byte(66u8)
+                push_f64_clean(mut w.buf, b)?
+                w.buf.push_str("*%\n")
+            }
+            .ImageScaling { a, b } => {
+                w.buf.push_str("%SFA")
+                push_f64_clean(mut w.buf, a)?
+                w.buf.push_byte(66u8)
+                push_f64_clean(mut w.buf, b)?
+                w.buf.push_str("*%\n")
+            }
+            .AxisSelect(ax) => match ax {
+                .AxBy => w.buf.push_str("%ASAXBY*%\n"),
+                .AyBx => w.buf.push_str("%ASAYBX*%\n"),
+            },
+            .Interpolate { x, y, i: io, j: jo } => w.write_interpolate(x, y, io, jo)?,
+            .Move { x, y } => w.write_move(x, y)?,
+            .Flash { x, y } => w.write_flash(x, y)?,
+            .SelectAperture(c) => w.write_select_aperture(c)?,
+            .Interpolation(m) => w.write_interpolation(m),
+            .Comment { text, is_standard } => w.write_comment(text, is_standard),
+            .RegionBegin => w.write_region_begin(),
+            .RegionEnd => w.write_region_end(),
+            .LegacySelectAperture => w.buf.push_str("G54*\n"),
+            .LegacyUnits(u) => match u {
+                .Inches => w.buf.push_str("G70*\n"),
+                .Millimeters => w.buf.push_str("G71*\n"),
+            },
+            .Quadrant(q) => w.write_quadrant(q),
+            .LegacyCoordMode(cm) => match cm {
+                .Absolute => w.buf.push_str("G90*\n"),
+                .Incremental => w.buf.push_str("G91*\n"),
+            },
+            .EndOfFile => w.write_eof(),
+        }
+        i += 1u64
+    }
+    w.finish()
+}

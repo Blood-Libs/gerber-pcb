@@ -1,0 +1,247 @@
+/// Unit tests for the modal geometric state machine (`GraphicsState`, exact circular arc
+/// & aperture bounding boxes, regions, incremental coordinates, step-and-repeat) and the
+/// canonical Gerber X2 serializer (`GerberWriter` and `write_gerber` round-trip tests).
+namespace gerber_pcb
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "graphics_state_linear_traces_and_flashes_bbox" {
+    let gbr: str = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.5*%\n%ADD11R,2.0X1.0*%\nG01*\nD10*\nX10000000Y20000000D02*\nX30000000Y20000000D01*\nD11*\nX40000000Y25000000D03*\nM02*\n"
+
+    let doc: GerberDoc = parse_gerber(gbr)?
+    let st_doc: GraphicsState = simulate_doc(doc)
+    let st_zero: GraphicsState = simulate_bytes_zero_alloc(gbr)?
+    assert st_doc == st_zero
+
+    assert st_doc.units == .Some(.Millimeters)
+    assert st_doc.interpolation == .Linear
+    assert st_doc.current_aperture == .Some(11i32)
+    assert st_doc.current_x == 40_000_000i64
+    assert st_doc.current_y == 25_000_000i64
+    assert st_doc.draw_count == 1u64
+    assert st_doc.move_count == 1u64
+    assert st_doc.flash_count == 1u64
+    assert st_doc.bbox.valid
+
+    // Trace from (10,20) to (30,20) with C,0.5 (r=0.25) -> x in [9.75, 30.25], y in [19.75, 20.25]
+    // Flash at (40,25) with R,2.0X1.0 (hx=1.0, hy=0.5) -> x in [39.0, 41.0], y in [24.5, 25.5]
+    assert approx(st_doc.bbox.min_x, 9.75, 1e-6)
+    assert approx(st_doc.bbox.max_x, 41.0, 1e-6)
+    assert approx(st_doc.bbox.min_y, 19.75, 1e-6)
+    assert approx(st_doc.bbox.max_y, 25.5, 1e-6)
+    assert approx(st_doc.bbox.width(), 31.25, 1e-6)
+    assert approx(st_doc.bbox.height(), 5.75, 1e-6)
+}
+
+test "graphics_state_circular_arcs_g75_and_g74_cardinal_extrema" {
+    // G75 multi-quadrant CCW semicircle from (10, 0) to (-10, 0) centered at (0, 0) -> I=-10, J=0
+    // Crosses top cardinal point (0, 10). Aperture C,1.0 -> r=0.5 -> bbox x in [-10.5, 10.5], y in [-0.5, 10.5]
+    let g_ccw: str = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.0*%\nD10*\nG75*\nG03*\nX10000000Y0D02*\nX-10000000Y0I-10000000J0D01*\nM02*\n"
+
+    let st1: GraphicsState = simulate_bytes_zero_alloc(g_ccw)?
+    assert st1.arc_count == 1u64
+    assert st1.quadrant == .Some(.Multi)
+    assert approx(st1.bbox.min_x, -10.5, 1e-6)
+    assert approx(st1.bbox.max_x, 10.5, 1e-6)
+    assert approx(st1.bbox.min_y, -0.5, 1e-6)
+    assert approx(st1.bbox.max_y, 10.5, 1e-6)
+
+    // Full 360-degree circle in G75 (start == end at (10,0), center at (0,0))
+    let g_full: str = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.5*%\nD10*\nG75*\nG02*\nX10000000Y0D02*\nX10000000Y0I-10000000J0D01*\nM02*\n"
+    let st2: GraphicsState = simulate_bytes_zero_alloc(g_full)?
+    assert approx(st2.bbox.min_x, -10.25, 1e-6)
+    assert approx(st2.bbox.max_x, 10.25, 1e-6)
+    assert approx(st2.bbox.min_y, -10.25, 1e-6)
+    assert approx(st2.bbox.max_y, 10.25, 1e-6)
+
+    // G74 single-quadrant quarter-circle CW from (0, 5) to (5, 0) centered at (0, 0), unsigned I=0, J=5
+    let g_sq: str = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.5*%\nD10*\nG74*\nG02*\nX0Y5000000D02*\nX5000000Y0I0J5000000D01*\nM02*\n"
+    let st3: GraphicsState = simulate_bytes_zero_alloc(g_sq)?
+    assert st3.quadrant == .Some(.Single)
+    assert approx(st3.bbox.min_x, -0.25, 1e-6)
+    assert approx(st3.bbox.max_x, 5.25, 1e-6)
+    assert approx(st3.bbox.min_y, -0.25, 1e-6)
+    assert approx(st3.bbox.max_y, 5.25, 1e-6)
+}
+
+test "graphics_state_region_mode_and_step_repeat" {
+    // Region G36..G37 ignores aperture radius (exact contour polygon [0..10] x [0..5])
+    // Step & Repeat 3x2 with step (15, 10) extends max_x to 10 + 2*15 = 40, max_y to 5 + 1*10 = 15
+    let gbr: str = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,4.0*%\nD10*\n%SRX3Y2I15.0J10.0*%\nG36*\nG01*\nX0Y0D02*\nX10000000Y0D01*\nX10000000Y5000000D01*\nX0Y5000000D01*\nX0Y0D01*\nG37*\n%SR*%\nM02*\n"
+
+    let st: GraphicsState = simulate_bytes_zero_alloc(gbr)?
+    assert st.region_count == 1u64
+    assert !st.in_region
+    assert approx(st.bbox.min_x, 0.0, 1e-6)
+    assert approx(st.bbox.min_y, 0.0, 1e-6)
+    assert approx(st.bbox.max_x, 40.0, 1e-6)
+    assert approx(st.bbox.max_y, 15.0, 1e-6)
+}
+
+test "gerber_writer_full_x2_roundtrip_and_idempotence" {
+    let cf: CoordFormat = CoordFormat.default_mm()
+    let w: GerberWriter = GerberWriter.new(cf)
+
+    let sw_vals: Vec<str> = Vec.new<str>()
+    sw_vals.push("BloodEDA")
+    sw_vals.push("gerber_pcb")
+    sw_vals.push("0.1.0")
+    w.write_attr(.File, ".GenerationSoftware", sw_vals)
+
+    let ff_vals: Vec<str> = Vec.new<str>()
+    ff_vals.push("Copper")
+    ff_vals.push("L1")
+    ff_vals.push("Top")
+    ff_vals.push("Signal")
+    w.write_attr(.File, ".FileFunction", ff_vals)
+
+    w.write_format_spec(cf)?
+    w.write_units(.Millimeters)
+    w.write_comment("Board top copper layer", false)
+
+    // Aperture macro + custom macro aperture + C/R/O/P apertures
+    let m_prims: Vec<MacroPrimitive> = Vec.new<MacroPrimitive>()
+    m_prims.push(.Comment("Thermal relief pad"))
+    m_prims.push(.Thermal {
+        center_x: .Value(0.0),
+        center_y: .Value(0.0),
+        outer_diameter: .Variable(1u32),
+        inner_diameter: .Variable(2u32),
+        gap: .Value(0.25),
+        rotation: .Value(45.0),
+    })
+    w.write_aperture_macro(ApertureMacro { name: "THERM1", primitives: m_prims })?
+
+    w.write_aperture_def(ApertureDef {
+        code: 10i32,
+        shape: .Circle { diameter: 0.25, hole_diameter: .None },
+    })?
+    w.write_aperture_def(ApertureDef {
+        code: 11i32,
+        shape: .Rectangle { x: 1.5, y: 0.75, hole_diameter: .Some(0.25) },
+    })?
+    w.write_aperture_def(ApertureDef {
+        code: 12i32,
+        shape: .Obround { x: 2.0, y: 1.0, hole_diameter: .None },
+    })?
+    w.write_aperture_def(ApertureDef {
+        code: 13i32,
+        shape: .Polygon { diameter: 2.5, vertices: 6u8, rotation: .Some(30.0), hole_diameter: .Some(0.5) },
+    })?
+    let m_args: Vec<MacroVal> = Vec.new<MacroVal>()
+    m_args.push(.Value(2.0))
+    m_args.push(.Value(1.0))
+    w.write_aperture_def(ApertureDef {
+        code: 14i32,
+        shape: .Macro { name: "THERM1", params: m_args },
+    })?
+
+    w.write_polarity(.Dark)
+    w.write_mirroring(.None)
+    w.write_rotation(0.0)?
+    w.write_scaling(1.0)?
+
+    w.write_select_aperture(10i32)?
+    w.write_quadrant(.Multi)
+    w.write_interpolation(.Linear)
+    w.write_move(.Some(1_000_000i64), .Some(2_000_000i64))?
+    w.write_interpolate(.Some(15_000_000i64), .Some(2_000_000i64), .None, .None)?
+    w.write_interpolation(.ClockwiseCircular)
+    w.write_interpolate(.Some(17_000_000i64), .Some(4_000_000i64), .Some(0i64), .Some(2_000_000i64))?
+
+    w.write_select_aperture(11i32)?
+    w.write_flash(.Some(20_000_000i64), .Some(5_000_000i64))?
+
+    w.write_region_begin()
+    w.write_interpolation(.Linear)
+    w.write_move(.Some(0i64), .Some(0i64))?
+    w.write_interpolate(.Some(5_000_000i64), .Some(0i64), .None, .None)?
+    w.write_interpolate(.Some(5_000_000i64), .Some(5_000_000i64), .None, .None)?
+    w.write_interpolate(.Some(0i64), .Some(5_000_000i64), .None, .None)?
+    w.write_interpolate(.Some(0i64), .Some(0i64), .None, .None)?
+    w.write_region_end()
+
+    w.write_polarity(.Clear)
+    w.write_select_aperture(12i32)?
+    w.write_flash(.Some(2_500_000i64), .Some(2_500_000i64))?
+    w.write_delete_attr(.None)
+    w.write_eof()
+
+    let bytes1: Vec<u8> = w.finish()
+    let doc1: GerberDoc = parse_gerber(bytes1.view_of())?
+    let bytes2: Vec<u8> = write_gerber(doc1)?
+    let doc2: GerberDoc = parse_gerber(bytes2.view_of())?
+
+    // Canonical byte-level and AST-level round-trip idempotence!
+    assert slice_eq(bytes1.view_of(), bytes2.view_of())
+    assert doc1 == doc2
+    assert doc1.apertures.len() == 5u64
+    assert doc1.macros.len() == 1u64
+    assert doc1.file_attributes.len() == 2u64
+}
+
+test "gerber_writer_trailing_zero_omission_roundtrip" {
+    let cf: CoordFormat = CoordFormat.new(.Trailing, .Absolute, 3u8, 4u8)
+    let w: GerberWriter = GerberWriter.new(cf)
+    w.write_format_spec(cf)?
+    w.write_units(.Millimeters)
+    w.write_aperture_def(ApertureDef {
+        code: 10i32,
+        shape: .Circle { diameter: 0.5, hole_diameter: .None },
+    })?
+    w.write_select_aperture(10i32)?
+    w.write_move(.Some(0i64), .Some(12_340_000i64))?
+    w.write_interpolate(.Some(-5_000_000i64), .Some(500_000i64), .None, .None)?
+    w.write_eof()
+
+    let raw: Vec<u8> = w.finish()
+    let doc: GerberDoc = parse_gerber(raw.view_of())?
+    assert doc.format_spec == .Some(cf)
+    assert doc.commands[4u64] == .Move { x: .Some(0i64), y: .Some(12_340_000i64) }
+    assert doc.commands[5u64] == .Interpolate {
+        x: .Some(-5_000_000i64),
+        y: .Some(500_000i64),
+        i: .None,
+        j: .None,
+    }
+}
+
+test "gerber_writer_all_macro_primitives_and_blocks_roundtrip" {
+    let gbr: str = "%FSLAX46Y46*%\n%MOMM*%\n%AMFULL_MAC*\n0 Comment line*\n$3=$1x0.5+0.25*\n1,1,$1,0,0,45*\n4,1,3,0,0,1,0,0.5,1,0,0,0*\n5,1,6,0,0,$2,30*\n6,0,0,5,0.25,0.25,3,0.125,6,0*\n7,0,0,2,1,0.25,45*\n20,1,0.25,-1,0,1,0,15*\n21,1,$1,$3,0,0,0*\n22,1,1,0.5,-0.5,-0.25,90*%\n%ADD50FULL_MAC,1.5X2*%\n%ABD100*%\nD50*\nX1000000Y2000000D03*\n%AB*%\n%SRX2Y3I10J15*%\nD100*\nX0Y0D03*\n%SR*%\n%INBOARD_L1*%\n%IPPOS*%\n%IR90*%\n%MIA1B0*%\n%OFA1.5B-2*%\n%SFA1B1*%\n%ASAXBY*%\nG04 #@! TA.AperFunction,Conductor*\nG70*\nG71*\nG74*\nG75*\nG90*\nG91*\nG54*\nM02*\n"
+    let doc1: GerberDoc = parse_gerber(gbr)?
+    let out1: Vec<u8> = write_gerber(doc1)?
+    let doc2: GerberDoc = parse_gerber(out1.view_of())?
+    let out2: Vec<u8> = write_gerber(doc2)?
+    assert doc1 == doc2
+    assert slice_eq(out1.view_of(), out2.view_of())
+}
+
+test "coord_conversion_and_writer_input_validation" {
+    assert coord_to_f64(12_345_678i64) == 12.345678
+    assert f64_to_coord_nano(12.345678)? == 12_345_678i64
+    assert f64_to_coord_nano(-0.5)? == -500_000i64
+
+    let w: GerberWriter = GerberWriter.new(CoordFormat.default_mm())
+    // Invalid scaling <= 0 rejected by writer
+    let bad_scale: bool = (try { w.write_scaling(0.0)?; false } catch {
+        GerberError.InvalidWriterInput => true,
+        _ => ?,
+    })
+    assert bad_scale
+
+    // Invalid aperture code < 10 rejected by writer
+    let bad_ap: bool = (try { w.write_select_aperture(5i32)?; false } catch {
+        GerberError.InvalidWriterInput => true,
+        _ => ?,
+    })
+    assert bad_ap
+
+    // Invalid format spec digits rejected by writer
+    let bad_fs: bool = (try { w.write_format_spec(CoordFormat.new(.Leading, .Absolute, 7u8, 6u8))?; false } catch {
+        GerberError.InvalidWriterInput => true,
+        _ => ?,
+    })
+    assert bad_fs
+}

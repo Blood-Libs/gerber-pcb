@@ -1,0 +1,449 @@
+/// Comprehensive unit tests for the RS-274X / Gerber X2/X3 zero-allocation lexer,
+/// streaming `GerberCommandIter`, aperture macros & expression evaluator, Gerber X2
+/// attributes, legacy/deprecated codes, and error handling.
+namespace gerber_pcb
+
+test "format_spec_and_units_all_variants" {
+    let g1: str = "%FSLAX46Y46*%\n%MOMM*%\nM02*\n"
+    let d1: GerberDoc = parse_gerber(g1)?
+    assert d1.format_spec == .Some(CoordFormat.new(.Leading, .Absolute, 4u8, 6u8))
+    assert d1.units == .Some(.Millimeters)
+    assert d1.commands.len() == 3u64
+
+    let g2: str = "%FSTIX24Y35*%\n%MOIN*%\nM02*\n"
+    let d2: GerberDoc = parse_gerber(g2)?
+    assert d2.format_spec == .Some(CoordFormat.new_xy(.Trailing, .Incremental, 2u8, 4u8, 3u8, 5u8))
+    assert d2.units == .Some(.Inches)
+
+    // UTF-8 BOM + CRLF tolerance
+    let bom_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_buf.push_byte(0xEFu8)
+    bom_buf.push_byte(0xBBu8)
+    bom_buf.push_byte(0xBFu8)
+    bom_buf.push_str("%FSLAX23Y23*%\r\n%MOMM*%\r\nM02*\r\n")
+    let d3: GerberDoc = parse_gerber(bom_buf.view_of())?
+    assert d3.format_spec == .Some(CoordFormat.new(.Leading, .Absolute, 2u8, 3u8))
+}
+
+test "standard_apertures_c_r_o_p_and_custom_macro_args" {
+    let gbr: str = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.25*%\n%ADD11C,1.5X0.75*%\n%ADD12R,2.0X1.25*%\n%ADD13R,3.0X1.5X0.5*%\n%ADD14O,2.5X1.0*%\n%ADD15O,2.5X1.0X0.375*%\n%ADD16P,2.0X6*%\n%ADD17P,2.5X8X22.5*%\n%ADD18P,3.0X4X45.0X0.5*%\n%ADD20THERM_PAD,1.5X0.75X0.25*%\n%ADD21NO_ARGS_MAC*%\nM02*\n"
+
+    let doc: GerberDoc = parse_gerber(gbr)?
+    assert doc.apertures.len() == 11u64
+
+    assert doc.apertures[0u64] == ApertureDef {
+        code: 10i32,
+        shape: .Circle { diameter: 0.25, hole_diameter: .None },
+    }
+    assert doc.apertures[1u64] == ApertureDef {
+        code: 11i32,
+        shape: .Circle { diameter: 1.5, hole_diameter: .Some(0.75) },
+    }
+    assert doc.apertures[2u64] == ApertureDef {
+        code: 12i32,
+        shape: .Rectangle { x: 2.0, y: 1.25, hole_diameter: .None },
+    }
+    assert doc.apertures[3u64] == ApertureDef {
+        code: 13i32,
+        shape: .Rectangle { x: 3.0, y: 1.5, hole_diameter: .Some(0.5) },
+    }
+    assert doc.apertures[4u64] == ApertureDef {
+        code: 14i32,
+        shape: .Obround { x: 2.5, y: 1.0, hole_diameter: .None },
+    }
+    assert doc.apertures[5u64] == ApertureDef {
+        code: 15i32,
+        shape: .Obround { x: 2.5, y: 1.0, hole_diameter: .Some(0.375) },
+    }
+    assert doc.apertures[6u64] == ApertureDef {
+        code: 16i32,
+        shape: .Polygon { diameter: 2.0, vertices: 6u8, rotation: .None, hole_diameter: .None },
+    }
+    assert doc.apertures[7u64] == ApertureDef {
+        code: 17i32,
+        shape: .Polygon { diameter: 2.5, vertices: 8u8, rotation: .Some(22.5), hole_diameter: .None },
+    }
+    assert doc.apertures[8u64] == ApertureDef {
+        code: 18i32,
+        shape: .Polygon { diameter: 3.0, vertices: 4u8, rotation: .Some(45.0), hole_diameter: .Some(0.5) },
+    }
+
+    match doc.apertures[9u64].shape {
+        .Macro { name, params } => {
+            assert name == "THERM_PAD"
+            assert params.len() == 3u64
+            assert params[0u64] == .Value(1.5)
+            assert params[1u64] == .Value(0.75)
+            assert params[2u64] == .Value(0.25)
+        }
+        _ => assert false,
+    }
+    match doc.apertures[10u64].shape {
+        .Macro { name, params } => {
+            assert name == "NO_ARGS_MAC"
+            assert params.len() == 0u64
+        }
+        _ => assert false,
+    }
+    assert doc.find_aperture_index(18i32) == .Some(8u64)
+    assert doc.find_aperture_index(99i32) == .None
+}
+
+test "aperture_macro_all_primitives_and_variables" {
+    let gbr: str = "%FSLAX46Y46*%\n%MOMM*%\n%AMALL_PRIMS*\n0 All standard RS-274X macro primitives*\n$3=$1x0.5+0.25*\n1,1,$1,0,0,45*\n4,1,3,0,0,1,0,0.5,1,0,0,0*\n5,1,6,0,0,$2,30*\n6,0,0,5.0,0.25,0.25,3,0.125,6.0,0*\n7,0,0,2.0,1.0,0.25,45*\n20,1,0.25,-1,0,1,0,15*\n21,1,$1,$3,0,0,0*\n22,1,1.0,0.5,-0.5,-0.25,90*%\n%ADD50ALL_PRIMS,1.5X2.0*%\nM02*\n"
+
+    let doc: GerberDoc = parse_gerber(gbr)?
+    assert doc.macros.len() == 1u64
+    assert doc.find_macro_index("ALL_PRIMS") == .Some(0u64)
+    let m: view ApertureMacro = doc.macros[0u64]
+    assert m.name == "ALL_PRIMS"
+    assert m.primitives.len() == 10u64
+
+    assert m.primitives[0u64] == .Comment("All standard RS-274X macro primitives")
+    assert m.primitives[1u64] == .VarDef { index: 3u32, expr: "$1x0.5+0.25" }
+    match m.primitives[2u64] {
+        .Circle { exposure, diameter, rotation, .. } => {
+            assert exposure == .Value(true)
+            assert diameter == .Variable(1u32)
+            assert rotation == .Some(.Value(45.0))
+        }
+        _ => assert false,
+    }
+    match m.primitives[3u64] {
+        .Outline { exposure, points, rotation } => {
+            assert exposure == .Value(true)
+            assert points.len() == 4u64
+            assert points[0u64] == (.Value(0.0), .Value(0.0))
+            assert points[1u64] == (.Value(1.0), .Value(0.0))
+            assert points[2u64] == (.Value(0.5), .Value(1.0))
+            assert points[3u64] == (.Value(0.0), .Value(0.0))
+            assert rotation == .Value(0.0)
+        }
+        _ => assert false,
+    }
+    match m.primitives[4u64] {
+        .Polygon { vertices, diameter, rotation, .. } => {
+            assert vertices == .Value(6u32)
+            assert diameter == .Variable(2u32)
+            assert rotation == .Value(30.0)
+        }
+        _ => assert false,
+    }
+    match m.primitives[5u64] {
+        .Moire { max_rings, outer_diameter, crosshair_length, .. } => {
+            assert max_rings == 3u32
+            assert outer_diameter == .Value(5.0)
+            assert crosshair_length == .Value(6.0)
+        }
+        _ => assert false,
+    }
+    match m.primitives[6u64] {
+        .Thermal { outer_diameter, inner_diameter, gap, rotation, .. } => {
+            assert outer_diameter == .Value(2.0)
+            assert inner_diameter == .Value(1.0)
+            assert gap == .Value(0.25)
+            assert rotation == .Value(45.0)
+        }
+        _ => assert false,
+    }
+    match m.primitives[7u64] {
+        .VectorLine { width, start_x, end_x, rotation, .. } => {
+            assert width == .Value(0.25)
+            assert start_x == .Value(-1.0)
+            assert end_x == .Value(1.0)
+            assert rotation == .Value(15.0)
+        }
+        _ => assert false,
+    }
+    match m.primitives[8u64] {
+        .CenterLine { width, height, .. } => {
+            assert width == .Variable(1u32)
+            assert height == .Variable(3u32)
+        }
+        _ => assert false,
+    }
+    match m.primitives[9u64] {
+        .LowerLeftLine { width, height, lower_left_x, lower_left_y, rotation, .. } => {
+            assert width == .Value(1.0)
+            assert height == .Value(0.5)
+            assert lower_left_x == .Value(-0.5)
+            assert lower_left_y == .Value(-0.25)
+            assert rotation == .Value(90.0)
+        }
+        _ => assert false,
+    }
+}
+
+test "macro_expression_evaluator_precedence_and_variables" {
+    let vars: [f64; 3] = [2.0, 3.0, 4.0]
+    let e1: str = "$1+$2x$3"
+    assert eval_macro_expr(e1, Span { start: 0u64, end: e1.len() }, vars)? == 14.0
+
+    let e2: str = "($1+$2)x$3"
+    assert eval_macro_expr(e2, Span { start: 0u64, end: e2.len() }, vars)? == 20.0
+
+    let e3: str = "($3-$1)/2.0-(-0.5)"
+    assert eval_macro_expr(e3, Span { start: 0u64, end: e3.len() }, vars)? == 1.5
+
+    // Unbound variable defaults to 0.0 per RS-274X
+    let e4: str = "$9+1.25"
+    assert eval_macro_expr(e4, Span { start: 0u64, end: e4.len() }, vars)? == 1.25
+
+    // Leading dot and leading plus decimal edge cases
+    let e5: str = "+.5+.25+2."
+    assert eval_macro_expr(e5, Span { start: 0u64, end: e5.len() }, vars)? == 2.75
+
+    // Division by zero fails cleanly
+    let bad: str = "1.0/0.0"
+    let ok_err: bool = (eval_macro_expr(bad, Span { start: 0u64, end: bad.len() }, vars) catch {
+        GerberError.InvalidMacroExpr { .. } => -999.0,
+        _ => ?,
+    }) == -999.0
+    assert ok_err
+}
+
+test "gerber_x2_attributes_and_standard_comments" {
+    let gbr: str = "%TF.GenerationSoftware,BloodEDA,GerberPCB,0.1.0*%\n%TF.Part,Single*%\n%TF.FileFunction,Copper,L1,Top,Signal*%\n%TF.FilePolarity,Positive*%\n%FSLAX46Y46*%\n%MOMM*%\n%TA.AperFunction,SMDPad,CuDef*%\n%ADD10R,1.25X0.75*%\n%TD.AperFunction*%\n%TO.N,VCC_3V3*%\n%TO.C,U1*%\n%TO.P,U1,14,VCC*%\nG04 Normal human comment*\nG04 #@! TA.AperFunction,Conductor*\n%TD*%\nM02*\n"
+
+    let it: GerberCommandIter = GerberCommandIter.new(gbr)
+    let tf_count: u64 = 0u64
+    let ta_count: u64 = 0u64
+    let to_count: u64 = 0u64
+    let td_count: u64 = 0u64
+    let std_comment_seen: bool = false
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        match ev {
+            .FileAttr(av) => {
+                if tf_count == 0u64 {
+                    assert classify_file_attr(gbr, av.name) == .GenerationSoftware
+                    let ait: AttrArgIter = AttrArgIter.new(gbr, av.args, av.has_args)
+                    let a0: Span = ait.next() ?? Span.empty()
+                    let a1: Span = ait.next() ?? Span.empty()
+                    let a2: Span = ait.next() ?? Span.empty()
+                    assert a0.eq_str(gbr, "BloodEDA")
+                    assert a1.eq_str(gbr, "GerberPCB")
+                    assert a2.eq_str(gbr, "0.1.0")
+                    assert ait.next().is_none()
+                }
+                tf_count += 1u64
+            }
+            .ApertureAttr(av) => {
+                assert classify_aperture_attr(gbr, av.name) == .AperFunction
+                ta_count += 1u64
+            }
+            .ObjectAttr(av) => {
+                if to_count == 0u64 { assert classify_object_attr(gbr, av.name) == .Net }
+                if to_count == 1u64 { assert classify_object_attr(gbr, av.name) == .Component }
+                if to_count == 2u64 { assert classify_object_attr(gbr, av.name) == .Pin }
+                to_count += 1u64
+            }
+            .DeleteAttr(sp) => {
+                if td_count == 0u64 { assert sp.eq_str(gbr, ".AperFunction") }
+                if td_count == 1u64 { assert sp.is_empty() }
+                td_count += 1u64
+            }
+            .Comment { text, is_standard } => {
+                if is_standard {
+                    assert text.eq_str(gbr, "TA.AperFunction,Conductor")
+                    std_comment_seen = true
+                } else {
+                    assert text.eq_str(gbr, "Normal human comment")
+                }
+            }
+            _ => (),
+        }
+    }
+    assert tf_count == 4u64
+    assert ta_count == 1u64
+    assert to_count == 3u64
+    assert td_count == 2u64
+    assert std_comment_seen
+}
+
+test "extended_transforms_sr_ab_and_deprecated_image_params" {
+    let gbr: str = "%FSLAX46Y46*%\n%MOMM*%\n%INTOP_COPPER*%\n%IPPOS*%\n%IR90*%\n%MIA1B0*%\n%OFA1.5B-2.0*%\n%SFA1.0B1.0*%\n%ASAXBY*%\n%LPD*%\n%LPC*%\n%LMN*%\n%LMX*%\n%LMY*%\n%LMXY*%\n%LR45.5*%\n%LS1.25*%\n%SRX2Y3I10.5J20.0*%\n%SR*%\n%ABD100*%\n%AB*%\nM02*\n"
+
+    let doc: GerberDoc = parse_gerber(gbr)?
+    assert doc.image_name == .Some("TOP_COPPER")
+    assert doc.commands.len() == 22u64
+    assert doc.commands[3u64] == .ImagePolarity(.Positive)
+    assert doc.commands[4u64] == .ImageRotation(.Deg90)
+    assert doc.commands[5u64] == .ImageMirroring(.A)
+    assert doc.commands[6u64] == .ImageOffset { a: 1.5, b: -2.0 }
+    assert doc.commands[7u64] == .ImageScaling { a: 1.0, b: 1.0 }
+    assert doc.commands[8u64] == .AxisSelect(.AxBy)
+    assert doc.commands[9u64] == .LoadPolarity(.Dark)
+    assert doc.commands[10u64] == .LoadPolarity(.Clear)
+    assert doc.commands[14u64] == .LoadMirroring(.XY)
+    assert doc.commands[15u64] == .LoadRotation(45.5)
+    assert doc.commands[16u64] == .LoadScaling(1.25)
+    assert doc.commands[17u64] == .StepRepeatOpen {
+        repeat_x: 2u32,
+        repeat_y: 3u32,
+        step_x: 10.5,
+        step_y: 20.0,
+    }
+    assert doc.commands[18u64] == .StepRepeatClose
+    assert doc.commands[19u64] == .ApertureBlockOpen(100i32)
+    assert doc.commands[20u64] == .ApertureBlockClose
+}
+
+test "coordinates_leading_trailing_modal_d01_and_combined_g_codes" {
+    // Trailing zero omission: FS 24 -> "2" == 20.0000 mm -> 20_000_000 nano
+    let g_trail: str = "%FSTAX24Y24*%\n%MOMM*%\n%ADD10C,0.2*%\nD10*\nX2Y-05D02*\nX0015Y0D01*\nM02*\n"
+    let dt: GerberDoc = parse_gerber(g_trail)?
+    assert dt.commands[4u64] == .Move { x: .Some(20_000_000i64), y: .Some(-5_000_000i64) }
+    assert dt.commands[5u64] == .Interpolate { x: .Some(150_000i64), y: .Some(0i64), i: .None, j: .None }
+
+    // Deprecated combined G01X...D01*, modal D01 without D-code, G54D10*, G70/G71/G90/G91
+    let g_leg: str = "%FSLAX34Y34*%\nG71*\nG90*\n%ADD10C,0.25*%\nG54D10*\nX10000Y20000D02*\nG01X30000Y20000D01*\nX40000Y50000*\nG74*\nG75*\nG70*\nG91*\nM02*\n"
+    let dl: GerberDoc = parse_gerber(g_leg)?
+    assert dl.commands[1u64] == .LegacyUnits(.Millimeters)
+    assert dl.commands[2u64] == .LegacyCoordMode(.Absolute)
+    assert dl.commands[4u64] == .LegacySelectAperture
+    assert dl.commands[5u64] == .SelectAperture(10i32)
+    assert dl.commands[7u64] == .Interpolation(.Linear)
+    assert dl.commands[8u64] == .Interpolate {
+        x: .Some(3_000_000i64),
+        y: .Some(2_000_000i64),
+        i: .None,
+        j: .None,
+    }
+    assert dl.commands[9u64] == .Interpolate {
+        x: .Some(4_000_000i64),
+        y: .Some(5_000_000i64),
+        i: .None,
+        j: .None,
+    }
+    assert dl.commands[10u64] == .Quadrant(.Single)
+    assert dl.commands[11u64] == .Quadrant(.Multi)
+    assert dl.commands[12u64] == .LegacyUnits(.Inches)
+    assert dl.commands[13u64] == .LegacyCoordMode(.Incremental)
+}
+
+test "error_cases_strict_validation" {
+    // 1. Missing M02*
+    let e1: bool = (parse_gerber("%FSLAX46Y46*%\n%MOMM*%\n") catch {
+        GerberError.MissingEndOfFile => GerberDoc.new(),
+        _ => { assert false; GerberDoc.new() },
+    }).commands.is_empty()
+    assert e1
+
+    // 2. Duplicate %FS
+    let e2: bool = (parse_gerber("%FSLAX46Y46*%\n%FSLAX46Y46*%\nM02*\n") catch {
+        GerberError.DuplicateFormatSpec { .. } => GerberDoc.new(),
+        _ => { assert false; GerberDoc.new() },
+    }).commands.is_empty()
+    assert e2
+
+    // 3. Duplicate %MO
+    let e3: bool = (parse_gerber("%FSLAX46Y46*%\n%MOMM*%\n%MOIN*%\nM02*\n") catch {
+        GerberError.DuplicateUnit { .. } => GerberDoc.new(),
+        _ => { assert false; GerberDoc.new() },
+    }).commands.is_empty()
+    assert e3
+
+    // 4. Operation before %FS
+    let e4: bool = (parse_gerber("%MOMM*%\nX100Y200D02*\nM02*\n") catch {
+        GerberError.OperationBeforeFormatSpec { .. } => GerberDoc.new(),
+        _ => { assert false; GerberDoc.new() },
+    }).commands.is_empty()
+    assert e4
+
+    // 5. Duplicate aperture definition
+    let e5: bool = (parse_gerber("%FSLAX46Y46*%\n%ADD10C,0.2*%\n%ADD10C,0.3*%\nM02*\n") catch {
+        GerberError.DuplicateAperture { code, .. } => { assert code == 10i32; GerberDoc.new() },
+        _ => { assert false; GerberDoc.new() },
+    }).commands.is_empty()
+    assert e5
+
+    // 6. Coordinate out of range for FS 23 (max < 100.000)
+    let e6: bool = (parse_gerber("%FSLAX23Y23*%\nX100001D02*\nM02*\n") catch {
+        GerberError.CoordinateOutOfRange { .. } => GerberDoc.new(),
+        _ => { assert false; GerberDoc.new() },
+    }).commands.is_empty()
+    assert e6
+
+    // 7. Invalid scaling <= 0
+    let e7: bool = (parse_gerber("%FSLAX46Y46*%\n%LS0.0*%\nM02*\n") catch {
+        GerberError.InvalidScaling { .. } => GerberDoc.new(),
+        _ => { assert false; GerberDoc.new() },
+    }).commands.is_empty()
+    assert e7
+
+    // 8. Coordinate without operation when modal D01 inactive
+    let e8: bool = (parse_gerber("%FSLAX46Y46*%\nX100Y200D02*\nX300Y400*\nM02*\n") catch {
+        GerberError.CoordinateWithoutOperation { .. } => GerberDoc.new(),
+        _ => { assert false; GerberDoc.new() },
+    }).commands.is_empty()
+    assert e8
+
+    // 9. Aperture code < 10
+    let e9: bool = (parse_gerber("%FSLAX46Y46*%\n%ADD9C,0.5*%\nM02*\n") catch {
+        GerberError.InvalidApertureCode { .. } => GerberDoc.new(),
+        _ => { assert false; GerberDoc.new() },
+    }).commands.is_empty()
+    assert e9
+
+    // 10. Unterminated extended command
+    let e10: bool = (parse_gerber("%FSLAX46Y46*") catch {
+        GerberError.UnterminatedExtended { .. } => GerberDoc.new(),
+        _ => { assert false; GerberDoc.new() },
+    }).commands.is_empty()
+    assert e10
+}
+
+test "streaming_iter_copy_snapshot_and_multicommand_line" {
+    // Multiple commands on a single line + @derive(Copy) snapshot/rewind on GerberCommandIter
+    let gbr: str = "%FSLAX46Y46*%%MOMM*%%ADD10C,0.25*%D10*G01*X1000000Y2000000D02*X3000000D01*Y4000000D01*M02*"
+    let it: GerberCommandIter = GerberCommandIter.new(gbr)
+    assert it.next()? == .Some(.FormatSpec(CoordFormat.default_mm()))
+    assert it.next()? == .Some(.Units(.Millimeters))
+    assert it.coord_format() == .Some(CoordFormat.default_mm())
+    assert it.units() == .Some(.Millimeters)
+
+    // Snapshot copy (O(1) stack copy, 0 heap allocs)
+    let saved: GerberCommandIter = it
+    let ev_a: Option<GerberEvent> = it.next()?
+    let ev_b: Option<GerberEvent> = saved.next()?
+    assert ev_a == ev_b
+
+    // Drain to EOF and verify omitted X/Y modal coordinates
+    let ops: u64 = 0u64
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        match ev {
+            .Move { x, y } => {
+                assert x == .Some(1_000_000i64) && y == .Some(2_000_000i64)
+                ops += 1u64
+            }
+            .Interpolate { x, y, .. } => {
+                if ops == 1u64 {
+                    assert x == .Some(3_000_000i64) && y.is_none()
+                } else if ops == 2u64 {
+                    assert x.is_none() && y == .Some(4_000_000i64)
+                }
+                ops += 1u64
+            }
+            _ => (),
+        }
+    }
+    assert ops == 3u64
+    assert it.saw_eof()
+}
+
+test "standalone_d01_d02_d03_and_incremental_mode" {
+    let gbr: str = "%FSLIX46Y46*%\n%MOMM*%\n%ADD10C,0.5*%\nD10*\nX1000000Y2000000D02*\nX500000Y-500000D01*\nD03*\nD02*\nD01*\nM02*\n"
+    let doc: GerberDoc = parse_gerber(gbr)?
+    assert doc.commands[6u64] == .Flash { x: .None, y: .None }
+    assert doc.commands[7u64] == .Move { x: .None, y: .None }
+    assert doc.commands[8u64] == .Interpolate { x: .None, y: .None, i: .None, j: .None }
+
+    let st: GraphicsState = simulate_doc(doc)
+    assert st.coord_mode == .Incremental
+    // Start (0,0) -> Move +(1,2) = (1,2) -> Draw +(0.5,-0.5) = (1.5,1.5)
+    assert st.current_x == 1_500_000i64
+    assert st.current_y == 1_500_000i64
+    assert st.flash_count == 1u64
+}

@@ -1,0 +1,552 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `GerberCommandIter`,
+/// `MacroPrimIter`, `MacroArgIter`, `AttrArgIter`, `eval_macro_expr`, and
+/// `simulate_bytes_zero_alloc`, plus `std.Tape` round-trip property suites and
+/// zero-trap fuzzing on arbitrary/mutated byte streams.
+namespace gerber_pcb
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_gerber_scan(src: [u8]) -> u64 fails { GerberError } {
+    let it: GerberCommandIter = GerberCommandIter.new(src)
+    let acc: u64 = 0u64
+    let count: u64 = 0u64
+    let vars: [f64; 3] = [1.5, 0.75, 0.25]
+
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        count += 1u64
+        match ev {
+            .FormatSpec(cf) => {
+                acc = acc + cf.x_int.to_u64() + cf.x_dec.to_u64() + cf.y_int.to_u64() + cf.y_dec.to_u64()
+            }
+            .Units(u) => {
+                acc = acc + match u { .Millimeters => 1u64, .Inches => 2u64 }
+            }
+            .ApertureDef(av) => {
+                acc = acc + av.code.to_u64()
+                match av.shape {
+                    .Circle { diameter, .. } => { acc = acc + diameter.to_bits() }
+                    .Rectangle { x, y, .. } => { acc = acc + x.to_bits() + y.to_bits() }
+                    .Obround { x, y, .. } => { acc = acc + x.to_bits() + y.to_bits() }
+                    .Polygon { diameter, vertices, .. } => { acc = acc + diameter.to_bits() + vertices.to_u64() }
+                    .Macro { name, args, has_args } => {
+                        acc = acc + name.len()
+                        let ait: MacroArgIter = MacroArgIter.new(src, args, has_args, it.line)
+                        loop {
+                            let .Some(mv) = ait.next()? else { break }
+                            let v: f64 = eval_macro_val(src, mv, vars)?
+                            acc = acc + v.to_bits()
+                        }
+                    }
+                }
+            }
+            .ApertureMacro { name, body } => {
+                acc = acc + name.len()
+                let pit: MacroPrimIter = MacroPrimIter.new(src, body, it.line)
+                loop {
+                    let .Some(pv) = pit.next()? else { break }
+                    match pv {
+                        .Comment(sp) => { acc = acc + sp.len() }
+                        .VarDef { index, expr } => {
+                            let v: f64 = eval_macro_expr(src, expr, vars)?
+                            acc = acc + index.to_u64() + v.to_bits()
+                        }
+                        .Circle { diameter, .. } => { acc = acc + eval_macro_val(src, diameter, vars)?.to_bits() }
+                        .Outline { num_vertices, points_span, .. } => {
+                            let oit: OutlinePointIter = OutlinePointIter.new(src, points_span, num_vertices, it.line)
+                            loop {
+                                let .Some(pt) = oit.next()? else { break }
+                                acc = acc + eval_macro_val(src, pt.0, vars)?.to_bits()
+                                    + eval_macro_val(src, pt.1, vars)?.to_bits()
+                            }
+                        }
+                        .Thermal { outer_diameter, inner_diameter, .. } => {
+                            acc = acc + eval_macro_val(src, outer_diameter, vars)?.to_bits()
+                                + eval_macro_val(src, inner_diameter, vars)?.to_bits()
+                        }
+                        _ => { acc = acc + 7u64 }
+                    }
+                }
+            }
+            .FileAttr(av) | .ApertureAttr(av) | .ObjectAttr(av) => {
+                acc = acc + av.name.len()
+                let ait: AttrArgIter = AttrArgIter.new(src, av.args, av.has_args)
+                loop {
+                    let .Some(sp) = ait.next() else { break }
+                    acc = acc + sp.len()
+                }
+            }
+            .Interpolate { x, y, i, j } => {
+                acc = acc + (x ?? 0i64).to_u64() + (y ?? 0i64).to_u64()
+                    + (i ?? 0i64).to_u64() + (j ?? 0i64).to_u64()
+            }
+            .Move { x, y } | .Flash { x, y } => {
+                acc = acc + (x ?? 0i64).to_u64() + (y ?? 0i64).to_u64()
+            }
+            .SelectAperture(c) => { acc = acc + c.to_u64() }
+            _ => { acc = acc + 1u64 }
+        }
+    }
+    acc + count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_pcb_bbox(src: [u8]) -> BoundingBox fails { GerberError } {
+    let st: GraphicsState = simulate_bytes_zero_alloc(src)?
+    st.bbox
+}
+
+test "budget_zero_alloc_full_pcb_parse_and_bbox" {
+    let w: GerberWriter = GerberWriter.new(CoordFormat.default_mm())
+    let ff: Vec<str> = Vec.new<str>()
+    ff.push("Copper")
+    ff.push("L1")
+    ff.push("Top")
+    ff.push("Signal")
+    w.write_attr(.File, ".FileFunction", ff)
+    w.write_format_spec(CoordFormat.default_mm())?
+    w.write_units(.Millimeters)
+
+    let mprims: Vec<MacroPrimitive> = Vec.new<MacroPrimitive>()
+    mprims.push(.Comment("Budget test macro"))
+    mprims.push(.VarDef { index: 3u32, expr: "$1x0.5+$2" })
+    mprims.push(.Circle {
+        exposure: .Value(true),
+        diameter: .Variable(1u32),
+        center_x: .Value(0.0),
+        center_y: .Value(0.0),
+        rotation: .Some(.Value(0.0)),
+    })
+    let opts: Vec<(MacroVal, MacroVal)> = Vec.new<(MacroVal, MacroVal)>()
+    opts.push((.Value(0.0), .Value(0.0)))
+    opts.push((.Value(1.0), .Value(0.0)))
+    opts.push((.Value(0.5), .Value(1.0)))
+    opts.push((.Value(0.0), .Value(0.0)))
+    mprims.push(.Outline { exposure: .Value(true), points: opts, rotation: .Value(0.0) })
+    mprims.push(.Thermal {
+        center_x: .Value(0.0),
+        center_y: .Value(0.0),
+        outer_diameter: .Variable(1u32),
+        inner_diameter: .Variable(2u32),
+        gap: .Value(0.25),
+        rotation: .Value(45.0),
+    })
+    w.write_aperture_macro(ApertureMacro { name: "B_MAC", primitives: mprims })?
+
+    w.write_aperture_def(ApertureDef { code: 10i32, shape: .Circle { diameter: 0.25, hole_diameter: .None } })?
+    w.write_aperture_def(ApertureDef { code: 11i32, shape: .Rectangle { x: 1.5, y: 0.75, hole_diameter: .None } })?
+    w.write_aperture_def(ApertureDef { code: 12i32, shape: .Obround { x: 2.0, y: 1.0, hole_diameter: .Some(0.5) } })?
+    w.write_aperture_def(ApertureDef { code: 13i32, shape: .Polygon { diameter: 2.0, vertices: 6u8, rotation: .Some(0.0), hole_diameter: .None } })?
+    let margs: Vec<MacroVal> = Vec.new<MacroVal>()
+    margs.push(.Value(1.5))
+    margs.push(.Value(0.75))
+    w.write_aperture_def(ApertureDef { code: 14i32, shape: .Macro { name: "B_MAC", params: margs } })?
+
+    w.write_polarity(.Dark)
+    w.write_select_aperture(10i32)?
+    w.write_quadrant(.Multi)
+    w.write_interpolation(.Linear)
+
+    let k: i64 = 0i64
+    while k < 120i64 {
+        let x0: i64 = k * 1_000_000i64
+        let y0: i64 = (k % 12i64) * 2_000_000i64
+        w.write_move(.Some(x0), .Some(y0))?
+        w.write_interpolate(.Some(x0 + 5_000_000i64), .Some(y0 + 1_000_000i64), .None, .None)?
+        k += 1i64
+    }
+    w.write_interpolation(.ClockwiseCircular)
+    w.write_interpolate(.Some(126_000_000i64), .Some(24_000_000i64), .Some(1_000_000i64), .Some(0i64))?
+    w.write_select_aperture(11i32)?
+    w.write_flash(.Some(130_000_000i64), .Some(25_000_000i64))?
+    w.write_eof()
+
+    let raw: Vec<u8> = w.finish()
+    let score: u64 = zero_alloc_full_gerber_scan(raw.view_of())?
+    assert score > 0u64
+
+    let bb: BoundingBox = zero_alloc_pcb_bbox(raw.view_of())?
+    assert bb.valid
+    assert bb.max_x >= 130.74
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Round-Trip & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "prop_gerber_writer_parser_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..8u64 {
+        let zo: ZeroOmission = if t.pick(2u64) == 0u64 { .Leading } else { .Trailing }
+        let mode: CoordinateMode = if t.pick(2u64) == 0u64 { .Absolute } else { .Incremental }
+        let x_int: u8 = (2u64 + t.pick(4u64)).to_u8() // 2..=5
+        let x_dec: u8 = (3u64 + t.pick(4u64)).to_u8() // 3..=6
+        let cf: CoordFormat = CoordFormat.new(zo, mode, x_int, x_dec)
+        let unit: Unit = if t.pick(2u64) == 0u64 { .Millimeters } else { .Inches }
+
+        let w: GerberWriter = GerberWriter.new(cf)
+        w.write_format_spec(cf)?
+        w.write_units(unit)
+
+        let n_aps: u64 = 1u64 + t.pick(5u64)
+        let ai: u64 = 0u64
+        while ai < n_aps {
+            let code: i32 = 10i32 + ai.to_i32()
+            let kind: u64 = t.pick(4u64)
+            let d1: f64 = (1u64 + t.pick(16u64)).to_f64() * 0.125
+            let d2: f64 = (1u64 + t.pick(16u64)).to_f64() * 0.125
+            let shape: ApertureShape = if kind == 0u64 {
+                .Circle { diameter: d1, hole_diameter: .None }
+            } else if kind == 1u64 {
+                .Rectangle { x: d1, y: d2, hole_diameter: .None }
+            } else if kind == 2u64 {
+                .Obround { x: d1, y: d2, hole_diameter: .None }
+            } else {
+                let verts: u8 = (3u64 + t.pick(10u64)).to_u8()
+                .Polygon { diameter: d1, vertices: verts, rotation: .Some(45.0), hole_diameter: .None }
+            }
+            w.write_aperture_def(ApertureDef { code, shape })?
+            ai += 1u64
+        }
+
+        w.write_select_aperture(10i32)?
+        w.write_quadrant(.Multi)
+        w.write_interpolation(.Linear)
+
+        let step_scale: i64 = pow10_i64(6u8 - x_dec)
+        let n_ops: u64 = 2u64 + t.pick(12u64)
+        let oi: u64 = 0u64
+        while oi < n_ops {
+            let raw_x: i64 = (t.pick(800u64).to_i64() - 400i64) * 100i64 * step_scale
+            let raw_y: i64 = (t.pick(800u64).to_i64() - 400i64) * 100i64 * step_scale
+            let op: u64 = t.pick(3u64)
+            if op == 0u64 {
+                w.write_move(.Some(raw_x), .Some(raw_y))?
+            } else if op == 1u64 {
+                w.write_interpolate(.Some(raw_x), .Some(raw_y), .None, .None)?
+            } else {
+                w.write_flash(.Some(raw_x), .Some(raw_y))?
+            }
+            oi += 1u64
+        }
+        w.write_eof()
+
+        let bytes1: Vec<u8> = w.finish()
+        let doc1: GerberDoc = parse_gerber(bytes1.view_of())?
+        let bytes2: Vec<u8> = write_gerber(doc1)?
+        let doc2: GerberDoc = parse_gerber(bytes2.view_of())?
+        assert doc1 == doc2
+        assert slice_eq(bytes1.view_of(), bytes2.view_of())
+
+        // Zero-alloc streaming state matches AST simulation
+        let st1: GraphicsState = simulate_doc(doc1)
+        let st2: GraphicsState = simulate_bytes_zero_alloc(bytes1.view_of())?
+        assert st1 == st2
+    }
+}
+
+priv fn is_any_gerber_err(e: GerberError) -> bool {
+    match e {
+        GerberError.UnexpectedEof { .. }
+        | GerberError.UnterminatedCommand { .. }
+        | GerberError.UnterminatedExtended { .. }
+        | GerberError.UnknownCommand { .. }
+        | GerberError.InvalidFormatSpec { .. }
+        | GerberError.DuplicateFormatSpec { .. }
+        | GerberError.OperationBeforeFormatSpec { .. }
+        | GerberError.InvalidUnit { .. }
+        | GerberError.DuplicateUnit { .. }
+        | GerberError.InvalidApertureCode { .. }
+        | GerberError.DuplicateAperture { .. }
+        | GerberError.InvalidApertureDef { .. }
+        | GerberError.InvalidMacroDef { .. }
+        | GerberError.InvalidMacroExpr { .. }
+        | GerberError.InvalidCoordinate { .. }
+        | GerberError.CoordinateOutOfRange { .. }
+        | GerberError.CoordinateWithoutOperation { .. }
+        | GerberError.InvalidPolarity { .. }
+        | GerberError.InvalidMirroring { .. }
+        | GerberError.InvalidRotation { .. }
+        | GerberError.InvalidScaling { .. }
+        | GerberError.InvalidStepRepeat { .. }
+        | GerberError.InvalidApertureBlock { .. }
+        | GerberError.InvalidAttribute { .. }
+        | GerberError.InvalidImageParam { .. }
+        | GerberError.InvalidNumber { .. }
+        | GerberError.InvalidUtf8 { .. }
+        | GerberError.MissingEndOfFile
+        | GerberError.IntegerOverflow
+        | GerberError.InvalidWriterInput => true,
+    }
+}
+
+priv fn try_next_event(mut it: GerberCommandIter) -> (Option<GerberEvent>, bool) {
+    let ev: Option<GerberEvent> = it.next() catch {
+        GerberError.UnexpectedEof { .. }
+        | GerberError.UnterminatedCommand { .. }
+        | GerberError.UnterminatedExtended { .. }
+        | GerberError.UnknownCommand { .. }
+        | GerberError.InvalidFormatSpec { .. }
+        | GerberError.DuplicateFormatSpec { .. }
+        | GerberError.OperationBeforeFormatSpec { .. }
+        | GerberError.InvalidUnit { .. }
+        | GerberError.DuplicateUnit { .. }
+        | GerberError.InvalidApertureCode { .. }
+        | GerberError.DuplicateAperture { .. }
+        | GerberError.InvalidApertureDef { .. }
+        | GerberError.InvalidMacroDef { .. }
+        | GerberError.InvalidMacroExpr { .. }
+        | GerberError.InvalidCoordinate { .. }
+        | GerberError.CoordinateOutOfRange { .. }
+        | GerberError.CoordinateWithoutOperation { .. }
+        | GerberError.InvalidPolarity { .. }
+        | GerberError.InvalidMirroring { .. }
+        | GerberError.InvalidRotation { .. }
+        | GerberError.InvalidScaling { .. }
+        | GerberError.InvalidStepRepeat { .. }
+        | GerberError.InvalidApertureBlock { .. }
+        | GerberError.InvalidAttribute { .. }
+        | GerberError.InvalidImageParam { .. }
+        | GerberError.InvalidNumber { .. }
+        | GerberError.InvalidUtf8 { .. }
+        | GerberError.MissingEndOfFile
+        | GerberError.IntegerOverflow
+        | GerberError.InvalidWriterInput => return (.None, false),
+    }
+    (ev, true)
+}
+
+priv fn try_next_prim(mut pit: MacroPrimIter) -> (Option<MacroPrimView>, bool) {
+    let pv: Option<MacroPrimView> = pit.next() catch {
+        GerberError.UnexpectedEof { .. }
+        | GerberError.UnterminatedCommand { .. }
+        | GerberError.UnterminatedExtended { .. }
+        | GerberError.UnknownCommand { .. }
+        | GerberError.InvalidFormatSpec { .. }
+        | GerberError.DuplicateFormatSpec { .. }
+        | GerberError.OperationBeforeFormatSpec { .. }
+        | GerberError.InvalidUnit { .. }
+        | GerberError.DuplicateUnit { .. }
+        | GerberError.InvalidApertureCode { .. }
+        | GerberError.DuplicateAperture { .. }
+        | GerberError.InvalidApertureDef { .. }
+        | GerberError.InvalidMacroDef { .. }
+        | GerberError.InvalidMacroExpr { .. }
+        | GerberError.InvalidCoordinate { .. }
+        | GerberError.CoordinateOutOfRange { .. }
+        | GerberError.CoordinateWithoutOperation { .. }
+        | GerberError.InvalidPolarity { .. }
+        | GerberError.InvalidMirroring { .. }
+        | GerberError.InvalidRotation { .. }
+        | GerberError.InvalidScaling { .. }
+        | GerberError.InvalidStepRepeat { .. }
+        | GerberError.InvalidApertureBlock { .. }
+        | GerberError.InvalidAttribute { .. }
+        | GerberError.InvalidImageParam { .. }
+        | GerberError.InvalidNumber { .. }
+        | GerberError.InvalidUtf8 { .. }
+        | GerberError.MissingEndOfFile
+        | GerberError.IntegerOverflow
+        | GerberError.InvalidWriterInput => return (.None, false),
+    }
+    (pv, true)
+}
+
+priv fn try_eval_expr(src: [u8], sp: Span, vars: [f64]) -> bool {
+    let v: f64 = eval_macro_expr(src, sp, vars) catch {
+        GerberError.InvalidMacroExpr { .. }
+        | GerberError.InvalidNumber { .. }
+        | GerberError.IntegerOverflow => return false,
+        GerberError.UnexpectedEof { .. }
+        | GerberError.UnterminatedCommand { .. }
+        | GerberError.UnterminatedExtended { .. }
+        | GerberError.UnknownCommand { .. }
+        | GerberError.InvalidFormatSpec { .. }
+        | GerberError.DuplicateFormatSpec { .. }
+        | GerberError.OperationBeforeFormatSpec { .. }
+        | GerberError.InvalidUnit { .. }
+        | GerberError.DuplicateUnit { .. }
+        | GerberError.InvalidApertureCode { .. }
+        | GerberError.DuplicateAperture { .. }
+        | GerberError.InvalidApertureDef { .. }
+        | GerberError.InvalidMacroDef { .. }
+        | GerberError.InvalidCoordinate { .. }
+        | GerberError.CoordinateOutOfRange { .. }
+        | GerberError.CoordinateWithoutOperation { .. }
+        | GerberError.InvalidPolarity { .. }
+        | GerberError.InvalidMirroring { .. }
+        | GerberError.InvalidRotation { .. }
+        | GerberError.InvalidScaling { .. }
+        | GerberError.InvalidStepRepeat { .. }
+        | GerberError.InvalidApertureBlock { .. }
+        | GerberError.InvalidAttribute { .. }
+        | GerberError.InvalidImageParam { .. }
+        | GerberError.InvalidUtf8 { .. }
+        | GerberError.MissingEndOfFile
+        | GerberError.InvalidWriterInput => return false,
+    }
+    v.is_finite()
+}
+
+priv fn try_parse_doc(buf: [u8], lenient: bool) -> bool {
+    let doc: GerberDoc = try {
+        if lenient { parse_gerber_lenient(buf)? } else { parse_gerber(buf)? }
+    } catch {
+        GerberError.UnexpectedEof { .. }
+        | GerberError.UnterminatedCommand { .. }
+        | GerberError.UnterminatedExtended { .. }
+        | GerberError.UnknownCommand { .. }
+        | GerberError.InvalidFormatSpec { .. }
+        | GerberError.DuplicateFormatSpec { .. }
+        | GerberError.OperationBeforeFormatSpec { .. }
+        | GerberError.InvalidUnit { .. }
+        | GerberError.DuplicateUnit { .. }
+        | GerberError.InvalidApertureCode { .. }
+        | GerberError.DuplicateAperture { .. }
+        | GerberError.InvalidApertureDef { .. }
+        | GerberError.InvalidMacroDef { .. }
+        | GerberError.InvalidMacroExpr { .. }
+        | GerberError.InvalidCoordinate { .. }
+        | GerberError.CoordinateOutOfRange { .. }
+        | GerberError.CoordinateWithoutOperation { .. }
+        | GerberError.InvalidPolarity { .. }
+        | GerberError.InvalidMirroring { .. }
+        | GerberError.InvalidRotation { .. }
+        | GerberError.InvalidScaling { .. }
+        | GerberError.InvalidStepRepeat { .. }
+        | GerberError.InvalidApertureBlock { .. }
+        | GerberError.InvalidAttribute { .. }
+        | GerberError.InvalidImageParam { .. }
+        | GerberError.InvalidNumber { .. }
+        | GerberError.InvalidUtf8 { .. }
+        | GerberError.MissingEndOfFile
+        | GerberError.IntegerOverflow
+        | GerberError.InvalidWriterInput => return false,
+    }
+    let _ = doc.commands.len()
+    true
+}
+
+priv fn try_sim_bytes(buf: [u8]) -> bool {
+    let st: GraphicsState = simulate_bytes_zero_alloc(buf) catch {
+        GerberError.UnexpectedEof { .. }
+        | GerberError.UnterminatedCommand { .. }
+        | GerberError.UnterminatedExtended { .. }
+        | GerberError.UnknownCommand { .. }
+        | GerberError.InvalidFormatSpec { .. }
+        | GerberError.DuplicateFormatSpec { .. }
+        | GerberError.OperationBeforeFormatSpec { .. }
+        | GerberError.InvalidUnit { .. }
+        | GerberError.DuplicateUnit { .. }
+        | GerberError.InvalidApertureCode { .. }
+        | GerberError.DuplicateAperture { .. }
+        | GerberError.InvalidApertureDef { .. }
+        | GerberError.InvalidMacroDef { .. }
+        | GerberError.InvalidMacroExpr { .. }
+        | GerberError.InvalidCoordinate { .. }
+        | GerberError.CoordinateOutOfRange { .. }
+        | GerberError.CoordinateWithoutOperation { .. }
+        | GerberError.InvalidPolarity { .. }
+        | GerberError.InvalidMirroring { .. }
+        | GerberError.InvalidRotation { .. }
+        | GerberError.InvalidScaling { .. }
+        | GerberError.InvalidStepRepeat { .. }
+        | GerberError.InvalidApertureBlock { .. }
+        | GerberError.InvalidAttribute { .. }
+        | GerberError.InvalidImageParam { .. }
+        | GerberError.InvalidNumber { .. }
+        | GerberError.InvalidUtf8 { .. }
+        | GerberError.MissingEndOfFile
+        | GerberError.IntegerOverflow
+        | GerberError.InvalidWriterInput => return false,
+    }
+    let _ = st.draw_count
+    true
+}
+
+priv fn fuzz_streaming_no_trap(buf: [u8]) -> u64 {
+    let it: GerberCommandIter = GerberCommandIter.new(buf)
+    let seen: u64 = 0u64
+    let vars: [f64; 2] = [1.0, 2.0]
+    loop {
+        let res: (Option<GerberEvent>, bool) = try_next_event(mut it)
+        if !res.1 {
+            return seen
+        }
+        let .Some(ev) = res.0 else { break }
+        seen += 1u64
+        if ev is .ApertureMacro { body, .. } {
+            let pit: MacroPrimIter = MacroPrimIter.new(buf, body, it.line)
+            loop {
+                let pres: (Option<MacroPrimView>, bool) = try_next_prim(mut pit)
+                if !pres.1 {
+                    break
+                }
+                let .Some(pv) = pres.0 else { break }
+                if pv is .VarDef { expr, .. } {
+                    let _ = try_eval_expr(buf, expr, vars)
+                }
+            }
+        }
+        if seen > 4096u64 {
+            break
+        }
+    }
+    seen
+}
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cases: u64 = 0u64
+    for _ in 0u64..40u64 {
+        let len: u64 = t.pick(128u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        let _ = fuzz_streaming_no_trap(buf.view_of())
+        let _ = try_parse_doc(buf.view_of(), true)
+        let _ = try_sim_bytes(buf.view_of())
+        let _ = try_eval_expr(buf.view_of(), Span { start: 0u64, end: len }, [1.0, 2.0])
+        cases += 1u64
+    }
+    assert cases == 40u64
+    assert is_any_gerber_err(.MissingEndOfFile)
+}
+
+test "fuzz_mutated_valid_gerber_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let base: str = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%AMTH*7,0,0,$1,$2,0.25,45*%\n%ADD10C,0.25*%\n%ADD11TH,1.5X0.75*%\nD10*\nG75*\nG01*\nX1000000Y2000000D02*\nX5000000Y2000000D01*\nG02*\nX6000000Y3000000I0J1000000D01*\nG36*\nX0Y0D02*\nX1000000Y0D01*\nG37*\nM02*\n"
+    let base_bytes: [u8] = base
+    let blen: u64 = base_bytes.len()
+    let cases: u64 = 0u64
+
+    for _ in 0u64..30u64 {
+        let mut_buf: Vec<u8> = Vec.with_capacity<u8>(blen)
+        let i: u64 = 0u64
+        while i < blen {
+            mut_buf.push(base_bytes[i])
+            i += 1u64
+        }
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let f: u64 = 0u64
+        while f < flips {
+            let idx: u64 = t.pick(blen)
+            mut_buf[idx] = t.pick(256u64).to_u8()
+            f += 1u64
+        }
+        let slice: [u8] = mut_buf.view_of()
+        let trunc_len: u64 = t.pick(blen + 1u64)
+        let _ = fuzz_streaming_no_trap(slice[0u64..trunc_len])
+        let _ = try_parse_doc(slice[0u64..trunc_len], false)
+        let _ = try_sim_bytes(slice[0u64..trunc_len])
+        cases += 1u64
+    }
+    assert cases == 30u64
+}

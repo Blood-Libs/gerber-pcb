@@ -1,0 +1,14 @@
+/// Pure Blood zero-allocation RS-274X / Gerber X2/X3 PCB manufacturing CAM codec:
+/// zero-alloc streaming command, macro, and attribute iterators (`GerberCommandIter`,
+/// `MacroPrimIter`, `MacroArgIter`, `AttrArgIter`), high-level AST (`GerberDoc`),
+/// exact fixed-decimal coordinates (`10^-6` nano-units), modal geometric state machine
+/// with exact arc & aperture bounding boxes (`GraphicsState`), aperture macro expression
+/// evaluator, and canonical Gerber X2 serializer (`GerberWriter`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "gerber_pcb"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

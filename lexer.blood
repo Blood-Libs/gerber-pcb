@@ -1,0 +1,1036 @@
+/// Zero-allocation byte scanner, fixed-decimal coordinate parser, sub-iterators
+/// (`AttrArgIter`, `MacroArgIter`, `MacroPrimIter`, `OutlinePointIter`), and
+/// recursive-descent aperture macro arithmetic expression evaluator (`eval_macro_expr`).
+///
+/// Every primitive in this module operates strictly over `[u8]` byte slices and `Span`s
+/// with zero heap allocations (`@budget(max_heap_allocs: 0)` provable).
+namespace gerber_pcb
+
+// ---------------------------------------------------------------------------
+// Character Classification & Trimming
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline(always)
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@inline(always)
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Returns `true` if `b` is a valid Gerber name start character (`[._$a-zA-Z]`).
+@inline(always)
+pub fn is_gerber_name_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 46u8 || b == 95u8 || b == 36u8
+}
+
+/// Returns `true` if `b` is a valid Gerber name continuation character (`[._$a-zA-Z0-9]`).
+@inline(always)
+pub fn is_gerber_name_continue(b: u8) -> bool {
+    is_gerber_name_start(b) || is_ascii_digit(b)
+}
+
+/// Trim leading and trailing ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) from `sp`.
+@inline(always)
+pub fn trim_span(src: [u8], sp: Span) -> Span {
+    let s: u64 = sp.start
+    let e: u64 = if sp.end > src.len() { src.len() } else { sp.end }
+    while s < e && is_ascii_ws(src[s]) {
+        s += 1u64
+    }
+    while e > s && is_ascii_ws(src[e - 1u64]) {
+        e -= 1u64
+    }
+    Span { start: s, end: e }
+}
+
+/// Skip optional UTF-8 BOM (`0xEF 0xBB 0xBF`) at offset 0.
+@inline(always)
+pub fn skip_bom(src: [u8]) -> u64 {
+    if src.len() >= 3u64 && src[0u64] == 0xEFu8 && src[1u64] == 0xBBu8 && src[2u64] == 0xBFu8 {
+        return 3u64
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Numeric Parsers
+// ---------------------------------------------------------------------------
+
+/// Parse an unsigned 64-bit decimal integer from a byte slice (trims ASCII whitespace).
+pub fn parse_u64_slice(src: [u8], sp: Span, line: u32) -> u64 fails { GerberError } {
+    let t: Span = trim_span(src, sp)
+    if t.is_empty() {
+        fail .InvalidNumber { offset: sp.start, line }
+    }
+    let p: u64 = t.start
+    let acc: u64 = 0u64
+    while p < t.end {
+        let b: u8 = src[p]
+        if !is_ascii_digit(b) {
+            fail .InvalidNumber { offset: p, line }
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .IntegerOverflow
+        }
+        acc = acc * 10u64 + d
+        p += 1u64
+    }
+    acc
+}
+
+/// Parse an unsigned 32-bit decimal integer from a span.
+pub fn parse_u32_slice(src: [u8], sp: Span, line: u32) -> u32 fails { GerberError } {
+    let v: u64 = parse_u64_slice(src, sp, line)?
+    if v > 4294967295u64 {
+        fail .IntegerOverflow
+    }
+    v.to_u32()
+}
+
+/// Parse a positive aperture code (`i32 >= 10`) from a span.
+pub fn parse_aperture_code_span(src: [u8], sp: Span, line: u32) -> i32 fails { GerberError } {
+    let t: Span = trim_span(src, sp)
+    if t.is_empty() {
+        fail .InvalidApertureCode { offset: sp.start, line }
+    }
+    let p: u64 = t.start
+    let acc: u64 = 0u64
+    while p < t.end {
+        let b: u8 = src[p]
+        if !is_ascii_digit(b) {
+            fail .InvalidApertureCode { offset: p, line }
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (2147483647u64 - d) / 10u64 {
+            fail .InvalidApertureCode { offset: p, line }
+        }
+        acc = acc * 10u64 + d
+        p += 1u64
+    }
+    if acc < 10u64 {
+        fail .InvalidApertureCode { offset: t.start, line }
+    }
+    acc.to_i32()
+}
+
+/// Parse a signed `u8` polygon vertex count (`3..=12`, or general `u8` for macro fields).
+pub fn parse_u8_slice(src: [u8], sp: Span, line: u32) -> u8 fails { GerberError } {
+    let v: u64 = parse_u64_slice(src, sp, line)?
+    if v > 255u64 {
+        fail .InvalidNumber { offset: sp.start, line }
+    }
+    v.to_u8()
+}
+
+/// Parse an IEEE-754 `f64` Gerber decimal `[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)` directly from `[u8]`
+/// with a fast zero-alloc path and exact `std.num.parse_f64_bytes` fallback.
+pub fn parse_f64_span(src: [u8], sp: Span, line: u32) -> f64 fails { GerberError } {
+    let t: Span = trim_span(src, sp)
+    if t.is_empty() {
+        fail .InvalidNumber { offset: sp.start, line }
+    }
+    let p: u64 = t.start
+    let end: u64 = t.end
+    let neg: bool = false
+    if src[p] == 45u8 || src[p] == 43u8 {
+        neg = src[p] == 45u8
+        p += 1u64
+    }
+    let digits_before: u64 = 0u64
+    let digits_after: u64 = 0u64
+    let has_dot: bool = false
+    let acc: u64 = 0u64
+    let fast_ok: bool = true
+    let total_digits: u64 = 0u64
+
+    while p < end && is_ascii_digit(src[p]) {
+        digits_before += 1u64
+        total_digits += 1u64
+        if total_digits <= 15u64 {
+            acc = acc * 10u64 + (src[p] - 48u8).to_u64()
+        } else {
+            fast_ok = false
+        }
+        p += 1u64
+    }
+    if p < end && src[p] == 46u8 {
+        has_dot = true
+        p += 1u64
+        while p < end && is_ascii_digit(src[p]) {
+            digits_after += 1u64
+            total_digits += 1u64
+            if total_digits <= 15u64 {
+                acc = acc * 10u64 + (src[p] - 48u8).to_u64()
+            } else {
+                fast_ok = false
+            }
+            p += 1u64
+        }
+    }
+    if (digits_before == 0u64 && digits_after == 0u64) || p != end {
+        fail .InvalidNumber { offset: t.start, line }
+    }
+
+    if !has_dot && fast_ok {
+        if !neg {
+            return acc.to_f64()
+        } else if acc != 0u64 {
+            return 0.0 - acc.to_f64()
+        } else {
+            return std.f64.from_bits(0x8000_0000_0000_0000u64)
+        }
+    }
+
+    // Exact decimal-to-IEEE-754 conversion via `std.num.parse_f64_bytes`.
+    // Normalize optional leading `+`, leading `.` (`".5"` -> `"0.5"`), and trailing `.` (`"2."` -> `"2"`)
+    // on the stack so all valid Gerber decimals parse with 0 heap allocations.
+    let s_start: u64 = if src[t.start] == 43u8 { t.start + 1u64 } else { t.start }
+    let s_end: u64 = if has_dot && digits_after == 0u64 { end - 1u64 } else { end }
+    if digits_before == 0u64 {
+        // Leading dot (`.5` or `-.5`) -> prepend `'0'` into a stack buffer.
+        let need: u64 = (s_end - s_start) + 1u64
+        if need > 64u64 {
+            fail .InvalidNumber { offset: t.start, line }
+        }
+        let buf: [u8; 64] = [0u8; 64]
+        let out_i: u64 = 0u64
+        let in_i: u64 = s_start
+        if in_i < s_end && src[in_i] == 45u8 {
+            buf[out_i] = 45u8
+            out_i += 1u64
+            in_i += 1u64
+        }
+        buf[out_i] = 48u8
+        out_i += 1u64
+        while in_i < s_end {
+            buf[out_i] = src[in_i]
+            out_i += 1u64
+            in_i += 1u64
+        }
+        return std.num.parse_f64_bytes(buf[0u64..out_i]) catch {
+            std.Malformed { .. } => fail .InvalidNumber { offset: t.start, line },
+        }
+    }
+    std.num.parse_f64_bytes(src[s_start..s_end]) catch {
+        std.Malformed { .. } => fail .InvalidNumber { offset: t.start, line },
+    }
+}
+
+/// Parse a raw Gerber coordinate integer (`[+-]?[0-9]+`) into exact `10^-6` nano-units (`i64`)
+/// according to `cf` (handling Leading/Trailing zero omission and range validation).
+pub fn parse_coord_nano(
+    src: [u8],
+    start: u64,
+    end: u64,
+    is_y: bool,
+    cf: CoordFormat,
+    line: u32,
+) -> i64 fails { GerberError } {
+    if start >= end {
+        fail .InvalidCoordinate { offset: start, line }
+    }
+    let p: u64 = start
+    let neg: bool = false
+    if src[p] == 45u8 || src[p] == 43u8 {
+        neg = src[p] == 45u8
+        p += 1u64
+    }
+    if p >= end {
+        fail .InvalidCoordinate { offset: start, line }
+    }
+    let int_digits: u8 = if is_y { cf.y_int } else { cf.x_int }
+    let dec_digits: u8 = if is_y { cf.y_dec } else { cf.x_dec }
+    let total_width: u64 = (int_digits + dec_digits).to_u64()
+
+    let digit_count: u64 = 0u64
+    let acc: u64 = 0u64
+    while p < end {
+        let b: u8 = src[p]
+        if !is_ascii_digit(b) {
+            fail .InvalidCoordinate { offset: p, line }
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (9_000_000_000_000u64 - d) / 10u64 {
+            fail .CoordinateOutOfRange { offset: start, line }
+        }
+        acc = acc * 10u64 + d
+        digit_count += 1u64
+        p += 1u64
+    }
+    if digit_count == 0u64 {
+        fail .InvalidCoordinate { offset: start, line }
+    }
+
+    // Trailing zero omission pads right with zeros to `int_digits + dec_digits` (except raw "0").
+    let raw_mag: i64 = acc.to_i64()
+    if cf.zero_omission == .Trailing && raw_mag != 0i64 && digit_count < total_width {
+        let pad: u64 = total_width - digit_count
+        if pad > 12u64 {
+            fail .CoordinateOutOfRange { offset: start, line }
+        }
+        raw_mag = checked_mul_i64(raw_mag, pow10_i64(pad.to_u8()))?
+    }
+
+    // Scale from `dec_digits` decimal places to canonical 6-decimal nano-units (`10^-6`).
+    let scale_exp: u8 = 6u8 - dec_digits
+    let nano_mag: i64 = if scale_exp > 0u8 {
+        checked_mul_i64(raw_mag, pow10_i64(scale_exp))?
+    } else {
+        raw_mag
+    }
+
+    // Validate against maximum representable magnitude `10^(int_digits + 6)` (RS-274X & gerber-types).
+    let max_limit: i64 = pow10_i64(int_digits + 6u8)
+    if nano_mag >= max_limit {
+        fail .CoordinateOutOfRange { offset: start, line }
+    }
+
+    if neg { 0i64 - nano_mag } else { nano_mag }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Attribute Argument Iterator (`AttrArgIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over comma-separated values of a Gerber X2 attribute (`%TF`/`%TA`/`%TO`).
+@derive(Copy)
+pub struct AttrArgIter {
+    pub src: [u8]
+    pub pos: u64
+    pub end: u64
+    pub done: bool
+}
+
+/// Construct an `AttrArgIter` over `attr.args` (`has_args == false` yields 0 items).
+@inline(always)
+pub fn AttrArgIter.new(src: [u8], args: Span, has_args: bool) -> AttrArgIter {
+    let e: u64 = if args.end > src.len() { src.len() } else { args.end }
+    let s: u64 = if args.start > e { e } else { args.start }
+    AttrArgIter { src, pos: s, end: e, done: !has_args }
+}
+
+/// Yield the next trimmed comma-separated argument `Span`, or `.None` when exhausted.
+pub fn AttrArgIter.next(mut it: AttrArgIter) -> Option<Span> {
+    if it.done {
+        return .None
+    }
+    let start: u64 = it.pos
+    let p: u64 = start
+    while p < it.end && it.src[p] != 44u8 {
+        p += 1u64
+    }
+    let item: Span = trim_span(it.src, Span { start, end: p })
+    if p < it.end {
+        it.pos = p + 1u64
+    } else {
+        it.pos = it.end
+        it.done = true
+    }
+    .Some(item)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Macro Parameter / Operand Classifiers & `MacroArgIter`
+// ---------------------------------------------------------------------------
+
+/// Classify a trimmed macro decimal parameter span as `Value(f64)`, `Variable(u32)`, or `Expr(Span)`.
+pub fn parse_macro_val_span(src: [u8], sp: Span, line: u32) -> MacroValView fails { GerberError } {
+    let t: Span = trim_span(src, sp)
+    if t.is_empty() {
+        fail .InvalidMacroDef { offset: sp.start, line }
+    }
+    // Check pure variable `$<digits>`
+    if src[t.start] == 36u8 && t.len() >= 2u64 {
+        let p: u64 = t.start + 1u64
+        let all_digits: bool = true
+        let acc: u64 = 0u64
+        while p < t.end {
+            let b: u8 = src[p]
+            if !is_ascii_digit(b) {
+                all_digits = false
+                break
+            }
+            let d: u64 = (b - 48u8).to_u64()
+            if acc > (4294967295u64 - d) / 10u64 {
+                all_digits = false
+                break
+            }
+            acc = acc * 10u64 + d
+            p += 1u64
+        }
+        if all_digits {
+            return .Variable(acc.to_u32())
+        }
+        return .Expr(t)
+    }
+
+    // Check plain numeric literal `[+-]?[0-9]+(\.[0-9]*)?` or `[+-]?\.[0-9]+`
+    let p: u64 = t.start
+    if src[p] == 43u8 || src[p] == 45u8 {
+        p += 1u64
+    }
+    let saw_digit: bool = false
+    let saw_dot: bool = false
+    let is_plain_num: bool = true
+    while p < t.end {
+        let b: u8 = src[p]
+        if is_ascii_digit(b) {
+            saw_digit = true
+        } else if b == 46u8 && !saw_dot {
+            saw_dot = true
+        } else {
+            is_plain_num = false
+            break
+        }
+        p += 1u64
+    }
+    if is_plain_num && saw_digit {
+        let val: f64 = parse_f64_span(src, t, line)?
+        return .Value(val)
+    }
+    .Expr(t)
+}
+
+/// Classify a trimmed macro boolean (`0`/`1`) parameter span.
+pub fn parse_macro_bool_span(src: [u8], sp: Span, line: u32) -> MacroBoolView fails { GerberError } {
+    let t: Span = trim_span(src, sp)
+    if t.is_empty() {
+        fail .InvalidMacroDef { offset: sp.start, line }
+    }
+    if t.len() == 1u64 {
+        if src[t.start] == 48u8 {
+            return .Value(false)
+        }
+        if src[t.start] == 49u8 {
+            return .Value(true)
+        }
+    }
+    match parse_macro_val_span(src, t, line)? {
+        .Variable(v) => .Variable(v),
+        .Expr(e) => .Expr(e),
+        .Value(_) => fail .InvalidMacroDef { offset: t.start, line },
+    }
+}
+
+/// Classify a trimmed macro unsigned integer parameter span.
+pub fn parse_macro_int_span(src: [u8], sp: Span, line: u32) -> MacroIntView fails { GerberError } {
+    let t: Span = trim_span(src, sp)
+    if t.is_empty() {
+        fail .InvalidMacroDef { offset: sp.start, line }
+    }
+    let all_digits: bool = true
+    let p: u64 = t.start
+    while p < t.end {
+        if !is_ascii_digit(src[p]) {
+            all_digits = false
+            break
+        }
+        p += 1u64
+    }
+    if all_digits {
+        let v: u32 = parse_u32_slice(src, t, line)?
+        return .Value(v)
+    }
+    match parse_macro_val_span(src, t, line)? {
+        .Variable(v) => .Variable(v),
+        .Expr(e) => .Expr(e),
+        .Value(_) => fail .InvalidMacroDef { offset: t.start, line },
+    }
+}
+
+/// Zero-allocation iterator over `X`-separated macro instantiation arguments in `%ADD<code><NAME>,<a1>X<a2>*%`.
+@derive(Copy)
+pub struct MacroArgIter {
+    pub src: [u8]
+    pub pos: u64
+    pub end: u64
+    pub line: u32
+}
+
+/// Construct a `MacroArgIter` over `args` span (`has_args == false` yields 0 items).
+@inline(always)
+pub fn MacroArgIter.new(src: [u8], args: Span, has_args: bool, line: u32) -> MacroArgIter {
+    if !has_args {
+        return MacroArgIter { src, pos: 0u64, end: 0u64, line }
+    }
+    let e: u64 = if args.end > src.len() { src.len() } else { args.end }
+    let s: u64 = if args.start > e { e } else { args.start }
+    MacroArgIter { src, pos: s, end: e, line }
+}
+
+/// Yield the next `MacroValView` argument separated by `'X'`, or `.None` when exhausted.
+pub fn MacroArgIter.next(mut it: MacroArgIter) -> Option<MacroValView> fails { GerberError } {
+    while it.pos < it.end {
+        let start: u64 = it.pos
+        let p: u64 = start
+        while p < it.end && it.src[p] != 88u8 {
+            p += 1u64
+        }
+        it.pos = if p < it.end { p + 1u64 } else { it.end }
+        let t: Span = trim_span(it.src, Span { start, end: p })
+        if !t.is_empty() {
+            let v: MacroValView = parse_macro_val_span(it.src, t, it.line)?
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Aperture Macro Primitive Iterator (`MacroPrimIter` & `OutlinePointIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over `(x, y)` coordinate pairs inside a code-`4` Outline macro primitive.
+@derive(Copy)
+pub struct OutlinePointIter {
+    pub src: [u8]
+    pub pos: u64
+    pub end: u64
+    pub remaining: u32
+    pub line: u32
+}
+
+/// Construct an `OutlinePointIter` yielding `num_vertices + 1` points `(start .. end)`.
+@inline(always)
+pub fn OutlinePointIter.new(
+    src: [u8],
+    points_span: Span,
+    num_vertices: u32,
+    line: u32,
+) -> OutlinePointIter {
+    let e: u64 = if points_span.end > src.len() { src.len() } else { points_span.end }
+    let s: u64 = if points_span.start > e { e } else { points_span.start }
+    OutlinePointIter { src, pos: s, end: e, remaining: num_vertices + 1u32, line }
+}
+
+priv fn next_comma_field(src: [u8], mut pos: u64, end: u64) -> Option<Span> {
+    while pos < end {
+        let start: u64 = pos
+        let p: u64 = start
+        while p < end && src[p] != 44u8 {
+            p += 1u64
+        }
+        pos = if p < end { p + 1u64 } else { end }
+        let t: Span = trim_span(src, Span { start, end: p })
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+/// Yield the next `(MacroValView, MacroValView)` outline vertex, or `.None` when exhausted.
+pub fn OutlinePointIter.next(
+    mut it: OutlinePointIter,
+) -> Option<(MacroValView, MacroValView)> fails { GerberError } {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let p: u64 = it.pos
+    let .Some(xs) = next_comma_field(it.src, mut p, it.end) else {
+        fail .InvalidMacroDef { offset: it.pos, line: it.line }
+    }
+    let .Some(ys) = next_comma_field(it.src, mut p, it.end) else {
+        fail .InvalidMacroDef { offset: p, line: it.line }
+    }
+    it.pos = p
+    it.remaining -= 1u32
+    let x: MacroValView = parse_macro_val_span(it.src, xs, it.line)?
+    let y: MacroValView = parse_macro_val_span(it.src, ys, it.line)?
+    .Some((x, y))
+}
+
+/// Zero-allocation iterator over `*`-terminated primitives and variable definitions inside `%AM<name>*<body>*%`.
+@derive(Copy)
+pub struct MacroPrimIter {
+    pub src: [u8]
+    pub pos: u64
+    pub end: u64
+    pub line: u32
+}
+
+/// Construct a `MacroPrimIter` over the `body` span of `GerberEvent.ApertureMacro`.
+@inline(always)
+pub fn MacroPrimIter.new(src: [u8], body: Span, line: u32) -> MacroPrimIter {
+    let e: u64 = if body.end > src.len() { src.len() } else { body.end }
+    let s: u64 = if body.start > e { e } else { body.start }
+    MacroPrimIter { src, pos: s, end: e, line }
+}
+
+priv fn collect_macro_fields(
+    src: [u8],
+    chunk: Span,
+    mut out: [Span; 12],
+) -> u64 {
+    let count: u64 = 0u64
+    let p: u64 = chunk.start
+    while p < chunk.end && count < 12u64 {
+        let start: u64 = p
+        while p < chunk.end && src[p] != 44u8 {
+            p += 1u64
+        }
+        let t: Span = trim_span(src, Span { start, end: p })
+        if !t.is_empty() {
+            out[count] = t
+            count += 1u64
+        }
+        if p < chunk.end {
+            p += 1u64
+        }
+    }
+    count
+}
+
+priv fn parse_outline_prim(src: [u8], chunk: Span, line: u32) -> MacroPrimView fails { GerberError } {
+    let p: u64 = chunk.start
+    let .Some(_) = next_comma_field(src, mut p, chunk.end) else {
+        fail .InvalidMacroDef { offset: chunk.start, line }
+    }
+    let .Some(exp_sp) = next_comma_field(src, mut p, chunk.end) else {
+        fail .InvalidMacroDef { offset: chunk.start, line }
+    }
+    let .Some(nvert_sp) = next_comma_field(src, mut p, chunk.end) else {
+        fail .InvalidMacroDef { offset: chunk.start, line }
+    }
+    let exposure: MacroBoolView = parse_macro_bool_span(src, exp_sp, line)?
+    let num_vertices: u32 = parse_u32_slice(src, nvert_sp, line)?
+    if num_vertices < 1u32 || num_vertices > 5000u32 {
+        fail .InvalidMacroDef { offset: nvert_sp.start, line }
+    }
+    let points_start: u64 = p
+    let pairs_needed: u32 = num_vertices + 1u32
+    let k: u32 = 0u32
+    let points_end: u64 = p
+    while k < pairs_needed {
+        let .Some(xs) = next_comma_field(src, mut p, chunk.end) else {
+            fail .InvalidMacroDef { offset: p, line }
+        }
+        let .Some(ys) = next_comma_field(src, mut p, chunk.end) else {
+            fail .InvalidMacroDef { offset: p, line }
+        }
+        let _ = parse_macro_val_span(src, xs, line)?
+        let _ = parse_macro_val_span(src, ys, line)?
+        points_end = ys.end
+        k += 1u32
+    }
+    let rotation: MacroValView = match next_comma_field(src, mut p, chunk.end) {
+        .Some(rot_sp) => parse_macro_val_span(src, rot_sp, line)?,
+        .None => .Value(0.0),
+    }
+    // Reject unexpected trailing fields after rotation.
+    if next_comma_field(src, mut p, chunk.end).is_some() {
+        fail .InvalidMacroDef { offset: p, line }
+    }
+    .Outline {
+        exposure,
+        num_vertices,
+        points_span: Span { start: points_start, end: points_end },
+        rotation,
+    }
+}
+
+/// Yield the next `MacroPrimView` in the macro body, or `.None` when complete.
+pub fn MacroPrimIter.next(mut it: MacroPrimIter) -> Option<MacroPrimView> fails { GerberError } {
+    while it.pos < it.end {
+        let start: u64 = it.pos
+        let p: u64 = start
+        while p < it.end && it.src[p] != 42u8 {
+            if it.src[p] == 10u8 {
+                it.line += 1u32
+            }
+            p += 1u64
+        }
+        it.pos = if p < it.end { p + 1u64 } else { it.end }
+        let chunk: Span = trim_span(it.src, Span { start, end: p })
+        if chunk.is_empty() {
+            continue
+        }
+
+        // Comment primitive `0 <text>`
+        if it.src[chunk.start] == 48u8 {
+            if chunk.len() == 1u64 {
+                return .Some(.Comment(Span.empty()))
+            }
+            if it.src[chunk.start + 1u64] == 32u8 || it.src[chunk.start + 1u64] == 9u8 {
+                let text: Span = trim_span(it.src, Span { start: chunk.start + 1u64, end: chunk.end })
+                return .Some(.Comment(text))
+            }
+        }
+
+        // Variable definition `$<num>=<expr>`
+        if it.src[chunk.start] == 36u8 {
+            let eq_pos: u64 = chunk.start + 1u64
+            while eq_pos < chunk.end && it.src[eq_pos] != 61u8 {
+                eq_pos += 1u64
+            }
+            if eq_pos >= chunk.end {
+                fail .InvalidMacroDef { offset: chunk.start, line: it.line }
+            }
+            let idx_sp: Span = Span { start: chunk.start + 1u64, end: eq_pos }
+            let idx: u32 = parse_u32_slice(it.src, idx_sp, it.line)?
+            let expr_sp: Span = trim_span(it.src, Span { start: eq_pos + 1u64, end: chunk.end })
+            if expr_sp.is_empty() {
+                fail .InvalidMacroDef { offset: eq_pos, line: it.line }
+            }
+            return .Some(.VarDef { index: idx, expr: expr_sp })
+        }
+
+        // Numeric primitive code: check first field
+        let fp: u64 = chunk.start
+        let .Some(code_sp) = next_comma_field(it.src, mut fp, chunk.end) else {
+            fail .InvalidMacroDef { offset: chunk.start, line: it.line }
+        }
+        let code: u32 = parse_u32_slice(it.src, code_sp, it.line)?
+
+        if code == 4u32 {
+            let prim: MacroPrimView = parse_outline_prim(it.src, chunk, it.line)?
+            return .Some(prim)
+        }
+
+        let fields: [Span; 12] = [Span.empty(); 12]
+        let n: u64 = collect_macro_fields(it.src, chunk, mut fields)
+        // Ensure no extra parameters beyond 12 exist.
+        if n == 12u64 {
+            let check_p: u64 = fields[11u64].end
+            while check_p < chunk.end && it.src[check_p] != 44u8 {
+                check_p += 1u64
+            }
+            if check_p < chunk.end {
+                let tail: Span = trim_span(it.src, Span { start: check_p + 1u64, end: chunk.end })
+                if !tail.is_empty() {
+                    fail .InvalidMacroDef { offset: tail.start, line: it.line }
+                }
+            }
+        }
+
+        if code == 1u32 {
+            // Circle: 1, exposure, diameter, cx, cy [, rot]
+            if n < 5u64 || n > 6u64 {
+                fail .InvalidMacroDef { offset: chunk.start, line: it.line }
+            }
+            let rot: Option<MacroValView> = if n == 6u64 {
+                .Some(parse_macro_val_span(it.src, fields[5u64], it.line)?)
+            } else {
+                .None
+            }
+            return .Some(.Circle {
+                exposure: parse_macro_bool_span(it.src, fields[1u64], it.line)?,
+                diameter: parse_macro_val_span(it.src, fields[2u64], it.line)?,
+                center_x: parse_macro_val_span(it.src, fields[3u64], it.line)?,
+                center_y: parse_macro_val_span(it.src, fields[4u64], it.line)?,
+                rotation: rot,
+            })
+        } else if code == 5u32 {
+            // Polygon: 5, exposure, vertices, cx, cy, diameter [, rot]
+            if n < 6u64 || n > 7u64 {
+                fail .InvalidMacroDef { offset: chunk.start, line: it.line }
+            }
+            let rot: MacroValView = if n == 7u64 {
+                parse_macro_val_span(it.src, fields[6u64], it.line)?
+            } else {
+                .Value(0.0)
+            }
+            return .Some(.Polygon {
+                exposure: parse_macro_bool_span(it.src, fields[1u64], it.line)?,
+                vertices: parse_macro_int_span(it.src, fields[2u64], it.line)?,
+                center_x: parse_macro_val_span(it.src, fields[3u64], it.line)?,
+                center_y: parse_macro_val_span(it.src, fields[4u64], it.line)?,
+                diameter: parse_macro_val_span(it.src, fields[5u64], it.line)?,
+                rotation: rot,
+            })
+        } else if code == 6u32 {
+            // Moire: 6, cx, cy, outer_d, ring_t, gap, max_rings, cross_t, cross_len [, rot]
+            if n < 9u64 || n > 10u64 {
+                fail .InvalidMacroDef { offset: chunk.start, line: it.line }
+            }
+            let rot: MacroValView = if n == 10u64 {
+                parse_macro_val_span(it.src, fields[9u64], it.line)?
+            } else {
+                .Value(0.0)
+            }
+            return .Some(.Moire {
+                center_x: parse_macro_val_span(it.src, fields[1u64], it.line)?,
+                center_y: parse_macro_val_span(it.src, fields[2u64], it.line)?,
+                outer_diameter: parse_macro_val_span(it.src, fields[3u64], it.line)?,
+                ring_thickness: parse_macro_val_span(it.src, fields[4u64], it.line)?,
+                gap: parse_macro_val_span(it.src, fields[5u64], it.line)?,
+                max_rings: parse_u32_slice(it.src, fields[6u64], it.line)?,
+                crosshair_thickness: parse_macro_val_span(it.src, fields[7u64], it.line)?,
+                crosshair_length: parse_macro_val_span(it.src, fields[8u64], it.line)?,
+                rotation: rot,
+            })
+        } else if code == 7u32 {
+            // Thermal: 7, cx, cy, outer_d, inner_d, gap, rot
+            if n != 7u64 {
+                fail .InvalidMacroDef { offset: chunk.start, line: it.line }
+            }
+            return .Some(.Thermal {
+                center_x: parse_macro_val_span(it.src, fields[1u64], it.line)?,
+                center_y: parse_macro_val_span(it.src, fields[2u64], it.line)?,
+                outer_diameter: parse_macro_val_span(it.src, fields[3u64], it.line)?,
+                inner_diameter: parse_macro_val_span(it.src, fields[4u64], it.line)?,
+                gap: parse_macro_val_span(it.src, fields[5u64], it.line)?,
+                rotation: parse_macro_val_span(it.src, fields[6u64], it.line)?,
+            })
+        } else if code == 20u32 {
+            // Vector Line: 20, exposure, width, sx, sy, ex, ey [, rot]
+            if n < 7u64 || n > 8u64 {
+                fail .InvalidMacroDef { offset: chunk.start, line: it.line }
+            }
+            let rot: MacroValView = if n == 8u64 {
+                parse_macro_val_span(it.src, fields[7u64], it.line)?
+            } else {
+                .Value(0.0)
+            }
+            return .Some(.VectorLine {
+                exposure: parse_macro_bool_span(it.src, fields[1u64], it.line)?,
+                width: parse_macro_val_span(it.src, fields[2u64], it.line)?,
+                start_x: parse_macro_val_span(it.src, fields[3u64], it.line)?,
+                start_y: parse_macro_val_span(it.src, fields[4u64], it.line)?,
+                end_x: parse_macro_val_span(it.src, fields[5u64], it.line)?,
+                end_y: parse_macro_val_span(it.src, fields[6u64], it.line)?,
+                rotation: rot,
+            })
+        } else if code == 21u32 {
+            // Center Line: 21, exposure, width, height, cx, cy [, rot]
+            if n < 6u64 || n > 7u64 {
+                fail .InvalidMacroDef { offset: chunk.start, line: it.line }
+            }
+            let rot: MacroValView = if n == 7u64 {
+                parse_macro_val_span(it.src, fields[6u64], it.line)?
+            } else {
+                .Value(0.0)
+            }
+            return .Some(.CenterLine {
+                exposure: parse_macro_bool_span(it.src, fields[1u64], it.line)?,
+                width: parse_macro_val_span(it.src, fields[2u64], it.line)?,
+                height: parse_macro_val_span(it.src, fields[3u64], it.line)?,
+                center_x: parse_macro_val_span(it.src, fields[4u64], it.line)?,
+                center_y: parse_macro_val_span(it.src, fields[5u64], it.line)?,
+                rotation: rot,
+            })
+        } else if code == 22u32 {
+            // Lower Left Line: 22, exposure, width, height, llx, lly [, rot]
+            if n < 6u64 || n > 7u64 {
+                fail .InvalidMacroDef { offset: chunk.start, line: it.line }
+            }
+            let rot: MacroValView = if n == 7u64 {
+                parse_macro_val_span(it.src, fields[6u64], it.line)?
+            } else {
+                .Value(0.0)
+            }
+            return .Some(.LowerLeftLine {
+                exposure: parse_macro_bool_span(it.src, fields[1u64], it.line)?,
+                width: parse_macro_val_span(it.src, fields[2u64], it.line)?,
+                height: parse_macro_val_span(it.src, fields[3u64], it.line)?,
+                lower_left_x: parse_macro_val_span(it.src, fields[4u64], it.line)?,
+                lower_left_y: parse_macro_val_span(it.src, fields[5u64], it.line)?,
+                rotation: rot,
+            })
+        } else {
+            fail .InvalidMacroDef { offset: chunk.start, line: it.line }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Aperture Macro Arithmetic Expression Evaluator (`eval_macro_expr`)
+// ---------------------------------------------------------------------------
+
+const MAX_EXPR_DEPTH: u32 = 48u32
+
+priv fn skip_expr_ws(src: [u8], mut p: u64, end: u64) {
+    while p < end && is_ascii_ws(src[p]) {
+        p += 1u64
+    }
+}
+
+priv fn eval_expr_add(
+    src: [u8],
+    mut p: u64,
+    end: u64,
+    vars: [f64],
+    depth: u32,
+) -> f64 fails { GerberError } {
+    if depth > MAX_EXPR_DEPTH {
+        fail .InvalidMacroExpr { offset: p }
+    }
+    let lhs: f64 = eval_expr_mul(src, mut p, end, vars, depth + 1u32)?
+    loop {
+        skip_expr_ws(src, mut p, end)
+        if p >= end {
+            break
+        }
+        let op: u8 = src[p]
+        if op == 43u8 {
+            p += 1u64
+            let rhs: f64 = eval_expr_mul(src, mut p, end, vars, depth + 1u32)?
+            lhs = lhs + rhs
+        } else if op == 45u8 {
+            p += 1u64
+            let rhs: f64 = eval_expr_mul(src, mut p, end, vars, depth + 1u32)?
+            lhs = lhs - rhs
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn eval_expr_mul(
+    src: [u8],
+    mut p: u64,
+    end: u64,
+    vars: [f64],
+    depth: u32,
+) -> f64 fails { GerberError } {
+    if depth > MAX_EXPR_DEPTH {
+        fail .InvalidMacroExpr { offset: p }
+    }
+    let lhs: f64 = eval_expr_unary(src, mut p, end, vars, depth + 1u32)?
+    loop {
+        skip_expr_ws(src, mut p, end)
+        if p >= end {
+            break
+        }
+        let op: u8 = src[p]
+        if op == 120u8 || op == 88u8 || op == 42u8 {
+            // Gerber spec uses lowercase `x` for multiplication; also accept `X` and `*`.
+            p += 1u64
+            let rhs: f64 = eval_expr_unary(src, mut p, end, vars, depth + 1u32)?
+            lhs = lhs * rhs
+        } else if op == 47u8 {
+            p += 1u64
+            let rhs: f64 = eval_expr_unary(src, mut p, end, vars, depth + 1u32)?
+            if rhs == 0.0 {
+                fail .InvalidMacroExpr { offset: p }
+            }
+            lhs = lhs / rhs
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn eval_expr_unary(
+    src: [u8],
+    mut p: u64,
+    end: u64,
+    vars: [f64],
+    depth: u32,
+) -> f64 fails { GerberError } {
+    if depth > MAX_EXPR_DEPTH {
+        fail .InvalidMacroExpr { offset: p }
+    }
+    skip_expr_ws(src, mut p, end)
+    if p >= end {
+        fail .InvalidMacroExpr { offset: p }
+    }
+    let b: u8 = src[p]
+    if b == 43u8 {
+        p += 1u64
+        return eval_expr_unary(src, mut p, end, vars, depth + 1u32)?
+    }
+    if b == 45u8 {
+        p += 1u64
+        let v: f64 = eval_expr_unary(src, mut p, end, vars, depth + 1u32)?
+        return 0.0 - v
+    }
+    if b == 40u8 {
+        p += 1u64
+        let v: f64 = eval_expr_add(src, mut p, end, vars, depth + 1u32)?
+        skip_expr_ws(src, mut p, end)
+        if p >= end || src[p] != 41u8 {
+            fail .InvalidMacroExpr { offset: p }
+        }
+        p += 1u64
+        return v
+    }
+    if b == 36u8 {
+        // Variable `$1`, `$2`, ... (1-based index into `vars`; undefined defaults to 0.0 per Gerber spec)
+        p += 1u64
+        let start: u64 = p
+        let idx: u64 = 0u64
+        while p < end && is_ascii_digit(src[p]) {
+            let d: u64 = (src[p] - 48u8).to_u64()
+            if idx > (1000000u64 - d) / 10u64 {
+                fail .InvalidMacroExpr { offset: start }
+            }
+            idx = idx * 10u64 + d
+            p += 1u64
+        }
+        if p == start || idx == 0u64 {
+            fail .InvalidMacroExpr { offset: start }
+        }
+        let slot: u64 = idx - 1u64
+        if slot < vars.len() {
+            return vars[slot]
+        }
+        return 0.0
+    }
+    // Numeric literal
+    let num_start: u64 = p
+    let saw_digit: bool = false
+    let saw_dot: bool = false
+    while p < end {
+        let ch: u8 = src[p]
+        if is_ascii_digit(ch) {
+            saw_digit = true
+            p += 1u64
+        } else if ch == 46u8 && !saw_dot {
+            saw_dot = true
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    if !saw_digit {
+        fail .InvalidMacroExpr { offset: num_start }
+    }
+    let val: f64 = parse_f64_span(src, Span { start: num_start, end: p }, 0u32) catch {
+        _ => fail .InvalidMacroExpr { offset: num_start },
+    }
+    val
+}
+
+/// Evaluate a Gerber aperture macro arithmetic expression (`+`, `-`, `x`/`/`, `(...)`, `$1..$n`)
+/// directly over `[u8]` with zero heap allocations. Variables are 1-indexed (`$1 == vars[0]`).
+pub fn eval_macro_expr(src: [u8], sp: Span, vars: [f64]) -> f64 fails { GerberError } {
+    let t: Span = trim_span(src, sp)
+    if t.is_empty() {
+        fail .InvalidMacroExpr { offset: sp.start }
+    }
+    let p: u64 = t.start
+    let val: f64 = eval_expr_add(src, mut p, t.end, vars, 0u32)?
+    skip_expr_ws(src, mut p, t.end)
+    if p != t.end || !val.is_finite() {
+        fail .InvalidMacroExpr { offset: p }
+    }
+    val
+}
+
+/// Evaluate a `MacroValView` (`Value`, `Variable`, or `Expr`) against 1-indexed `vars` with 0 allocs.
+pub fn eval_macro_val(src: [u8], v: MacroValView, vars: [f64]) -> f64 fails { GerberError } {
+    match v {
+        .Value(x) => x,
+        .Variable(idx) => {
+            if idx == 0u32 {
+                fail .InvalidMacroExpr { offset: 0u64 }
+            }
+            let slot: u64 = (idx - 1u32).to_u64()
+            if slot < vars.len() { vars[slot] } else { 0.0 }
+        }
+        .Expr(sp) => eval_macro_expr(src, sp, vars)?,
+    }
+}

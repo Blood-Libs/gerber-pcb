@@ -1,0 +1,1284 @@
+/// Zero-allocation streaming RS-274X / Gerber X2/X3 command iterator (`GerberCommandIter`)
+/// and high-level owned AST parser (`parse_gerber`, `parse_gerber_lenient`).
+///
+/// `GerberCommandIter` is a compact 56-byte `@derive(Copy)` iterator that parses arbitrarily
+/// large PCB Gerber files directly from `[u8]` with **0 heap allocations** (`@budget(max_heap_allocs: 0)`).
+namespace gerber_pcb
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Streaming Iterator (`GerberCommandIter`)
+// ---------------------------------------------------------------------------
+
+const FLAG_HAS_CF: u8 = 1u8
+const FLAG_ZO_TRAILING: u8 = 2u8
+const FLAG_MODE_INC: u8 = 4u8
+const FLAG_HAS_UNITS: u8 = 8u8
+const FLAG_UNITS_IN: u8 = 16u8
+const FLAG_HAS_IMG_NAME: u8 = 32u8
+const FLAG_MODAL_INTERP: u8 = 64u8
+const FLAG_SAW_EOF: u8 = 128u8
+
+const PENDING_NONE: u8 = 0u8
+const PENDING_COORD_OP: u8 = 1u8
+const PENDING_D_CMD: u8 = 2u8
+
+/// Zero-allocation streaming parser over a raw `[u8]` Gerber RS-274X / X2/X3 buffer.
+/// Compact 56-byte `@derive(Copy)` state for maximum hot-loop cache efficiency.
+@derive(Copy)
+pub struct GerberCommandIter {
+    pub src: [u8]
+    pub pos: u64
+    priv pending_start: u64
+    priv pending_end: u64
+    pub line: u32
+    priv cf_x_int: u8
+    priv cf_x_dec: u8
+    priv cf_y_int: u8
+    priv cf_y_dec: u8
+    priv flags: u8
+    priv pending_kind: u8
+}
+
+/// Construct a new zero-allocation streaming command iterator over `src`.
+@inline(always)
+pub fn GerberCommandIter.new(src: [u8]) -> GerberCommandIter {
+    GerberCommandIter {
+        src,
+        pos: skip_bom(src),
+        pending_start: 0u64,
+        pending_end: 0u64,
+        line: 1u32,
+        cf_x_int: 0u8,
+        cf_x_dec: 0u8,
+        cf_y_int: 0u8,
+        cf_y_dec: 0u8,
+        flags: 0u8,
+        pending_kind: PENDING_NONE,
+    }
+}
+
+/// Active `CoordFormat` parsed so far, or `.None` if `%FS` has not been seen yet.
+@inline(always)
+pub fn GerberCommandIter.coord_format(it: GerberCommandIter) -> Option<CoordFormat> {
+    if (it.flags & FLAG_HAS_CF) == 0u8 {
+        return .None
+    }
+    let zo: ZeroOmission = if (it.flags & FLAG_ZO_TRAILING) != 0u8 { .Trailing } else { .Leading }
+    let mode: CoordinateMode = if (it.flags & FLAG_MODE_INC) != 0u8 { .Incremental } else { .Absolute }
+    .Some(CoordFormat.new_xy(zo, mode, it.cf_x_int, it.cf_x_dec, it.cf_y_int, it.cf_y_dec))
+}
+
+/// Active `Unit` parsed so far, or `.None` if `%MO` has not been seen yet.
+@inline(always)
+pub fn GerberCommandIter.units(it: GerberCommandIter) -> Option<Unit> {
+    if (it.flags & FLAG_HAS_UNITS) == 0u8 {
+        return .None
+    }
+    if (it.flags & FLAG_UNITS_IN) != 0u8 { .Some(.Inches) } else { .Some(.Millimeters) }
+}
+
+/// Returns `true` if an `M02*` (or legacy `M00*`) End-of-File command has been observed.
+@inline(always)
+pub fn GerberCommandIter.saw_eof(it: GerberCommandIter) -> bool {
+    (it.flags & FLAG_SAW_EOF) != 0u8
+}
+
+/// Update modal `D01` interpolation flag according to RS-274X section 8.3.
+@inline(always)
+priv fn update_modal(mut it: GerberCommandIter, ev: GerberEvent) {
+    match ev {
+        .Interpolate { .. } => { it.flags = it.flags | FLAG_MODAL_INTERP }
+        .Move { .. } | .Flash { .. } | .SelectAperture(_) => {
+            it.flags = it.flags & (255u8 ^ FLAG_MODAL_INTERP)
+        }
+        _ => (),
+    }
+}
+
+/// Parse `%FS[LT][AI]X<xi><xd>Y<yi><yd>` body (without surrounding `%` and `*%`).
+priv fn parse_fs_body(
+    mut it: GerberCommandIter,
+    start: u64,
+    end: u64,
+    line: u32,
+) -> GerberEvent fails { GerberError } {
+    let src: [u8] = it.src
+    if (it.flags & FLAG_HAS_CF) != 0u8 {
+        fail .DuplicateFormatSpec { offset: start, line }
+    }
+    let len: u64 = end - start
+    // Minimum valid: FS L A X 4 6 Y 4 6 -> 10 bytes
+    if len != 10u64 {
+        fail .InvalidFormatSpec { offset: start, line }
+    }
+    let zo: ZeroOmission = match src[start + 2u64] {
+        76u8 => .Leading,   // 'L'
+        84u8 => .Trailing,  // 'T'
+        _ => fail .InvalidFormatSpec { offset: start + 2u64, line },
+    }
+    let mode: CoordinateMode = match src[start + 3u64] {
+        65u8 => .Absolute,     // 'A'
+        73u8 => .Incremental,  // 'I'
+        _ => fail .InvalidFormatSpec { offset: start + 3u64, line },
+    }
+    if src[start + 4u64] != 88u8 || src[start + 7u64] != 89u8 {
+        fail .InvalidFormatSpec { offset: start + 4u64, line }
+    }
+    let b_xi: u8 = src[start + 5u64]
+    let b_xd: u8 = src[start + 6u64]
+    let b_yi: u8 = src[start + 8u64]
+    let b_yd: u8 = src[start + 9u64]
+    if !is_ascii_digit(b_xi) || !is_ascii_digit(b_xd) || !is_ascii_digit(b_yi) || !is_ascii_digit(b_yd) {
+        fail .InvalidFormatSpec { offset: start + 5u64, line }
+    }
+    let cf: CoordFormat = CoordFormat.new_xy(
+        zo,
+        mode,
+        b_xi - 48u8,
+        b_xd - 48u8,
+        b_yi - 48u8,
+        b_yd - 48u8,
+    )
+    if !cf.is_valid() {
+        fail .InvalidFormatSpec { offset: start + 5u64, line }
+    }
+    it.cf_x_int = cf.x_int
+    it.cf_x_dec = cf.x_dec
+    it.cf_y_int = cf.y_int
+    it.cf_y_dec = cf.y_dec
+    it.flags = it.flags | FLAG_HAS_CF
+    if cf.zero_omission == .Trailing { it.flags = it.flags | FLAG_ZO_TRAILING }
+    if cf.mode == .Incremental { it.flags = it.flags | FLAG_MODE_INC }
+    .FormatSpec(cf)
+}
+
+/// Parse `%MOMM` or `%MOIN` body.
+priv fn parse_mo_body(
+    mut it: GerberCommandIter,
+    start: u64,
+    end: u64,
+    line: u32,
+) -> GerberEvent fails { GerberError } {
+    let src: [u8] = it.src
+    if (it.flags & FLAG_HAS_UNITS) != 0u8 {
+        fail .DuplicateUnit { offset: start, line }
+    }
+    let len: u64 = end - start
+    if len != 4u64 {
+        fail .InvalidUnit { offset: start, line }
+    }
+    let c0: u8 = src[start + 2u64]
+    let c1: u8 = src[start + 3u64]
+    let u: Unit = if c0 == 77u8 && c1 == 77u8 {
+        .Millimeters
+    } else if c0 == 73u8 && c1 == 78u8 {
+        .Inches
+    } else {
+        fail .InvalidUnit { offset: start + 2u64, line }
+    }
+    it.flags = it.flags | FLAG_HAS_UNITS
+    if u == .Inches { it.flags = it.flags | FLAG_UNITS_IN }
+    .Units(u)
+}
+
+/// Split `X`-separated standard aperture modifiers into a fixed 4-slot stack array (0 allocs).
+priv fn split_x_modifiers(src: [u8], sp: Span, mut out: [Span; 4]) -> Option<u64> {
+    let count: u64 = 0u64
+    let p: u64 = sp.start
+    while p <= sp.end {
+        let seg_start: u64 = p
+        while p < sp.end && src[p] != 88u8 {
+            p += 1u64
+        }
+        let seg: Span = trim_span(src, Span { start: seg_start, end: p })
+        if seg.is_empty() {
+            return .None
+        }
+        if count >= 4u64 {
+            return .None
+        }
+        out[count] = seg
+        count += 1u64
+        if p >= sp.end {
+            break
+        }
+        p += 1u64
+    }
+    .Some(count)
+}
+
+/// Parse `%ADD<code><name>[,<params>]` body.
+priv fn parse_ad_body(
+    src: [u8],
+    start: u64,
+    end: u64,
+    line: u32,
+) -> GerberEvent fails { GerberError } {
+    // Must begin with "ADD"
+    if end - start < 5u64 || src[start + 2u64] != 68u8 {
+        fail .InvalidApertureDef { offset: start, line }
+    }
+    let p: u64 = start + 3u64
+    let code_start: u64 = p
+    while p < end && is_ascii_digit(src[p]) {
+        p += 1u64
+    }
+    if p == code_start {
+        fail .InvalidApertureCode { offset: code_start, line }
+    }
+    let code: i32 = parse_aperture_code_span(src, Span { start: code_start, end: p }, line)?
+
+    // Aperture name (`C`, `R`, `O`, `P`, or macro name `[._$a-zA-Z][._$a-zA-Z0-9]{0,126}`)
+    if p >= end || !is_gerber_name_start(src[p]) {
+        fail .InvalidApertureDef { offset: p, line }
+    }
+    let name_start: u64 = p
+    p += 1u64
+    while p < end && is_gerber_name_continue(src[p]) {
+        p += 1u64
+    }
+    let name_end: u64 = p
+    let name_len: u64 = name_end - name_start
+    if name_len == 0u64 || name_len > 127u64 {
+        fail .InvalidApertureDef { offset: name_start, line }
+    }
+
+    let has_args: bool = false
+    let args_sp: Span = Span.empty()
+    if p < end {
+        if src[p] != 44u8 {
+            fail .InvalidApertureDef { offset: p, line }
+        }
+        p += 1u64
+        has_args = true
+        args_sp = trim_span(src, Span { start: p, end })
+    }
+
+    // Macro instantiation when name length > 1
+    if name_len > 1u64 {
+        if has_args {
+            let ait: MacroArgIter = MacroArgIter.new(src, args_sp, true, line)
+            loop {
+                let .Some(_) = ait.next()? else { break }
+            }
+        }
+        return .ApertureDef(ApertureDefView {
+            code,
+            shape: .Macro {
+                name: Span { start: name_start, end: name_end },
+                args: args_sp,
+                has_args,
+            },
+        })
+    }
+
+    // Standard 1-letter aperture primitive: C, R, O, P
+    let kind: u8 = src[name_start]
+    if !has_args || args_sp.is_empty() {
+        fail .InvalidApertureDef { offset: name_start, line }
+    }
+    let mods: [Span; 4] = [Span.empty(); 4]
+    let .Some(mc) = split_x_modifiers(src, args_sp, mut mods) else {
+        fail .InvalidApertureDef { offset: args_sp.start, line }
+    }
+
+    if kind == 67u8 {
+        // Circle: diameter [X hole_diameter]
+        if mc < 1u64 || mc > 2u64 {
+            fail .InvalidApertureDef { offset: args_sp.start, line }
+        }
+        let diam: f64 = parse_f64_span(src, mods[0u64], line)?
+        let hole: Option<f64> = if mc == 2u64 {
+            .Some(parse_f64_span(src, mods[1u64], line)?)
+        } else {
+            .None
+        }
+        return .ApertureDef(ApertureDefView {
+            code,
+            shape: .Circle { diameter: diam, hole_diameter: hole },
+        })
+    } else if kind == 82u8 {
+        // Rectangle: x X y [X hole_diameter]
+        if mc < 2u64 || mc > 3u64 {
+            fail .InvalidApertureDef { offset: args_sp.start, line }
+        }
+        let x: f64 = parse_f64_span(src, mods[0u64], line)?
+        let y: f64 = parse_f64_span(src, mods[1u64], line)?
+        let hole: Option<f64> = if mc == 3u64 {
+            .Some(parse_f64_span(src, mods[2u64], line)?)
+        } else {
+            .None
+        }
+        return .ApertureDef(ApertureDefView {
+            code,
+            shape: .Rectangle { x, y, hole_diameter: hole },
+        })
+    } else if kind == 79u8 {
+        // Obround: x X y [X hole_diameter]
+        if mc < 2u64 || mc > 3u64 {
+            fail .InvalidApertureDef { offset: args_sp.start, line }
+        }
+        let x: f64 = parse_f64_span(src, mods[0u64], line)?
+        let y: f64 = parse_f64_span(src, mods[1u64], line)?
+        let hole: Option<f64> = if mc == 3u64 {
+            .Some(parse_f64_span(src, mods[2u64], line)?)
+        } else {
+            .None
+        }
+        return .ApertureDef(ApertureDefView {
+            code,
+            shape: .Obround { x, y, hole_diameter: hole },
+        })
+    } else if kind == 80u8 {
+        // Polygon: diameter X vertices [X rotation [X hole_diameter]]
+        if mc < 2u64 || mc > 4u64 {
+            fail .InvalidApertureDef { offset: args_sp.start, line }
+        }
+        let diam: f64 = parse_f64_span(src, mods[0u64], line)?
+        let verts: u8 = parse_u8_slice(src, mods[1u64], line)?
+        if verts < 3u8 || verts > 12u8 {
+            fail .InvalidApertureDef { offset: mods[1u64].start, line }
+        }
+        let rot: Option<f64> = if mc >= 3u64 {
+            .Some(parse_f64_span(src, mods[2u64], line)?)
+        } else {
+            .None
+        }
+        let hole: Option<f64> = if mc == 4u64 {
+            .Some(parse_f64_span(src, mods[3u64], line)?)
+        } else {
+            .None
+        }
+        return .ApertureDef(ApertureDefView {
+            code,
+            shape: .Polygon {
+                diameter: diam,
+                vertices: verts,
+                rotation: rot,
+                hole_diameter: hole,
+            },
+        })
+    }
+    fail .InvalidApertureDef { offset: name_start, line }
+}
+
+/// Parse `%AM<name>*<primitives...>` body (everything inside `%...*%` excluding trailing `*`).
+priv fn parse_am_body(
+    src: [u8],
+    start: u64,
+    end: u64,
+    line: u32,
+) -> GerberEvent fails { GerberError } {
+    let p: u64 = start + 2u64
+    while p < end && src[p] != 42u8 {
+        p += 1u64
+    }
+    if p >= end {
+        fail .InvalidMacroDef { offset: start, line }
+    }
+    let name: Span = trim_span(src, Span { start: start + 2u64, end: p })
+    if name.is_empty() {
+        fail .InvalidMacroDef { offset: start + 2u64, line }
+    }
+    let body: Span = Span { start: p + 1u64, end }
+    // Eager zero-alloc validation of every primitive in the macro body.
+    let pit: MacroPrimIter = MacroPrimIter.new(src, body, line)
+    let count: u64 = 0u64
+    loop {
+        let .Some(_) = pit.next()? else { break }
+        count += 1u64
+    }
+    if count == 0u64 {
+        fail .InvalidMacroDef { offset: body.start, line }
+    }
+    .ApertureMacro { name, body }
+}
+
+/// Parse `%SR` (Close) or `%SRX<u32>Y<u32>I<f64>J<f64>` (Open).
+priv fn parse_sr_body(src: [u8], start: u64, end: u64, line: u32) -> GerberEvent fails { GerberError } {
+    if end - start == 2u64 {
+        return .StepRepeatClose
+    }
+    let p: u64 = start + 2u64
+    if p >= end || src[p] != 88u8 {
+        fail .InvalidStepRepeat { offset: p, line }
+    }
+    p += 1u64
+    let x_start: u64 = p
+    while p < end && is_ascii_digit(src[p]) {
+        p += 1u64
+    }
+    let rx: u32 = parse_u32_slice(src, Span { start: x_start, end: p }, line)?
+    if p >= end || src[p] != 89u8 {
+        fail .InvalidStepRepeat { offset: p, line }
+    }
+    p += 1u64
+    let y_start: u64 = p
+    while p < end && is_ascii_digit(src[p]) {
+        p += 1u64
+    }
+    let ry: u32 = parse_u32_slice(src, Span { start: y_start, end: p }, line)?
+    if rx == 0u32 || ry == 0u32 {
+        fail .InvalidStepRepeat { offset: start, line }
+    }
+    if p >= end || src[p] != 73u8 {
+        fail .InvalidStepRepeat { offset: p, line }
+    }
+    p += 1u64
+    let i_start: u64 = p
+    while p < end && src[p] != 74u8 {
+        p += 1u64
+    }
+    if p >= end {
+        fail .InvalidStepRepeat { offset: p, line }
+    }
+    let sx: f64 = parse_f64_span(src, Span { start: i_start, end: p }, line)?
+    p += 1u64
+    let sy: f64 = parse_f64_span(src, Span { start: p, end }, line)?
+    .StepRepeatOpen { repeat_x: rx, repeat_y: ry, step_x: sx, step_y: sy }
+}
+
+/// Parse `%AB` (Close) or `%ABD<code>` (Open).
+priv fn parse_ab_body(src: [u8], start: u64, end: u64, line: u32) -> GerberEvent fails { GerberError } {
+    if end - start == 2u64 {
+        return .ApertureBlockClose
+    }
+    if end - start < 4u64 || src[start + 2u64] != 68u8 {
+        fail .InvalidApertureBlock { offset: start, line }
+    }
+    let code: i32 = parse_aperture_code_span(src, Span { start: start + 3u64, end }, line)?
+    .ApertureBlockOpen(code)
+}
+
+/// Parse `%TF`, `%TA`, or `%TO` attribute body into an `AttrView`.
+priv fn parse_attr_body(src: [u8], start: u64, end: u64, line: u32) -> AttrView fails { GerberError } {
+    let body_start: u64 = start + 2u64
+    if body_start >= end {
+        fail .InvalidAttribute { offset: start, line }
+    }
+    let p: u64 = body_start
+    while p < end && src[p] != 44u8 {
+        p += 1u64
+    }
+    let name: Span = trim_span(src, Span { start: body_start, end: p })
+    if name.is_empty() {
+        fail .InvalidAttribute { offset: body_start, line }
+    }
+    if p < end {
+        return AttrView {
+            name,
+            args: Span { start: p + 1u64, end },
+            has_args: true,
+        }
+    }
+    AttrView { name, args: Span.empty(), has_args: false }
+}
+
+/// Parse optional `A<f64>` and `B<f64>` image offset/scaling parameters (`%OF`, `%SF`).
+priv fn parse_ab_f64_pair(
+    src: [u8],
+    start: u64,
+    end: u64,
+    default_val: f64,
+    line: u32,
+) -> (f64, f64) fails { GerberError } {
+    let a: f64 = default_val
+    let b: f64 = default_val
+    let p: u64 = start + 2u64
+    if p < end && src[p] == 65u8 {
+        p += 1u64
+        let a_start: u64 = p
+        while p < end && src[p] != 66u8 {
+            p += 1u64
+        }
+        a = parse_f64_span(src, Span { start: a_start, end: p }, line)?
+    }
+    if p < end && src[p] == 66u8 {
+        p += 1u64
+        b = parse_f64_span(src, Span { start: p, end }, line)?
+        p = end
+    }
+    if p != end {
+        fail .InvalidImageParam { offset: p, line }
+    }
+    (a, b)
+}
+
+/// Parse deprecated `%MI[A(0|1)][B(0|1)]` image mirroring.
+priv fn parse_mi_body(src: [u8], start: u64, end: u64, line: u32) -> GerberEvent fails { GerberError } {
+    let ma: bool = false
+    let mb: bool = false
+    let p: u64 = start + 2u64
+    if p < end && src[p] == 65u8 {
+        p += 1u64
+        if p >= end || (src[p] != 48u8 && src[p] != 49u8) {
+            fail .InvalidImageParam { offset: p, line }
+        }
+        ma = src[p] == 49u8
+        p += 1u64
+    }
+    if p < end && src[p] == 66u8 {
+        p += 1u64
+        if p >= end || (src[p] != 48u8 && src[p] != 49u8) {
+            fail .InvalidImageParam { offset: p, line }
+        }
+        mb = src[p] == 49u8
+        p += 1u64
+    }
+    if p != end {
+        fail .InvalidImageParam { offset: p, line }
+    }
+    let m: ImageMirroring = match (ma, mb) {
+        (false, false) => .None,
+        (true, false) => .A,
+        (false, true) => .B,
+        (true, true) => .AB,
+    }
+    .ImageMirroring(m)
+}
+
+/// Parse an extended command block `%...*%` starting at `it.pos` (where `src[it.pos] == '%'`).
+priv fn parse_extended(mut it: GerberCommandIter) -> GerberEvent fails { GerberError } {
+    let src: [u8] = it.src
+    let n: u64 = src.len()
+    let open_pos: u64 = it.pos
+    let cmd_line: u32 = it.line
+    let p: u64 = open_pos + 1u64
+
+    // Scan forward to closing `%` (requiring preceding `*` before `%` after optional ws).
+    let close_pct: u64 = n
+    while p < n {
+        let b: u8 = src[p]
+        if b == 10u8 {
+            it.line += 1u32
+        } else if b == 37u8 {
+            close_pct = p
+            break
+        }
+        p += 1u64
+    }
+    if close_pct >= n {
+        fail .UnterminatedExtended { offset: open_pos, line: cmd_line }
+    }
+    it.pos = close_pct + 1u64
+
+    // Trim whitespace inside `%...%`, then require trailing `*`.
+    let inner: Span = trim_span(src, Span { start: open_pos + 1u64, end: close_pct })
+    if inner.len() < 3u64 || src[inner.end - 1u64] != 42u8 {
+        fail .UnterminatedExtended { offset: open_pos, line: cmd_line }
+    }
+    let start: u64 = inner.start
+    let end: u64 = inner.end - 1u64
+    if end - start < 2u64 {
+        fail .UnknownCommand { offset: start, line: cmd_line }
+    }
+    let c0: u8 = src[start]
+    let c1: u8 = src[start + 1u64]
+
+    if c0 == 70u8 && c1 == 83u8 {
+        // FS: Format Specification
+        return parse_fs_body(mut it, start, end, cmd_line)?
+    } else if c0 == 77u8 && c1 == 79u8 {
+        // MO: Units
+        return parse_mo_body(mut it, start, end, cmd_line)?
+    } else if c0 == 65u8 && c1 == 68u8 {
+        // AD: Aperture Definition
+        return parse_ad_body(src, start, end, cmd_line)?
+    } else if c0 == 65u8 && c1 == 77u8 {
+        // AM: Aperture Macro
+        return parse_am_body(src, start, end, cmd_line)?
+    } else if c0 == 76u8 && c1 == 80u8 {
+        // LP: Load Polarity (LPD / LPC)
+        if end - start != 3u64 {
+            fail .InvalidPolarity { offset: start, line: cmd_line }
+        }
+        let pol: Polarity = match src[start + 2u64] {
+            68u8 => .Dark,
+            67u8 => .Clear,
+            _ => fail .InvalidPolarity { offset: start + 2u64, line: cmd_line },
+        }
+        return .LoadPolarity(pol)
+    } else if c0 == 76u8 && c1 == 77u8 {
+        // LM: Load Mirroring (N, X, Y, XY)
+        let rem: u64 = end - (start + 2u64)
+        let mir: Mirroring = if rem == 1u64 && src[start + 2u64] == 78u8 {
+            .None
+        } else if rem == 1u64 && src[start + 2u64] == 88u8 {
+            .X
+        } else if rem == 1u64 && src[start + 2u64] == 89u8 {
+            .Y
+        } else if rem == 2u64 && src[start + 2u64] == 88u8 && src[start + 3u64] == 89u8 {
+            .XY
+        } else {
+            fail .InvalidMirroring { offset: start + 2u64, line: cmd_line }
+        }
+        return .LoadMirroring(mir)
+    } else if c0 == 76u8 && c1 == 82u8 {
+        // LR: Load Rotation
+        let angle: f64 = parse_f64_span(src, Span { start: start + 2u64, end }, cmd_line) catch {
+            _ => fail .InvalidRotation { offset: start + 2u64, line: cmd_line },
+        }
+        return .LoadRotation(angle)
+    } else if c0 == 76u8 && c1 == 83u8 {
+        // LS: Load Scaling (> 0.0)
+        let scale: f64 = parse_f64_span(src, Span { start: start + 2u64, end }, cmd_line) catch {
+            _ => fail .InvalidScaling { offset: start + 2u64, line: cmd_line },
+        }
+        if !(scale > 0.0) || !scale.is_finite() {
+            fail .InvalidScaling { offset: start + 2u64, line: cmd_line }
+        }
+        return .LoadScaling(scale)
+    } else if c0 == 83u8 && c1 == 82u8 {
+        // SR: Step & Repeat
+        return parse_sr_body(src, start, end, cmd_line)?
+    } else if c0 == 65u8 && c1 == 66u8 {
+        // AB: Aperture Block
+        return parse_ab_body(src, start, end, cmd_line)?
+    } else if c0 == 84u8 && c1 == 70u8 {
+        // TF: File Attribute
+        let attr: AttrView = parse_attr_body(src, start, end, cmd_line)?
+        return .FileAttr(attr)
+    } else if c0 == 84u8 && c1 == 65u8 {
+        // TA: Aperture Attribute
+        let attr: AttrView = parse_attr_body(src, start, end, cmd_line)?
+        return .ApertureAttr(attr)
+    } else if c0 == 84u8 && c1 == 79u8 {
+        // TO: Object Attribute
+        let attr: AttrView = parse_attr_body(src, start, end, cmd_line)?
+        return .ObjectAttr(attr)
+    } else if c0 == 84u8 && c1 == 68u8 {
+        // TD: Delete Attribute
+        let name: Span = trim_span(src, Span { start: start + 2u64, end })
+        return .DeleteAttr(name)
+    } else if c0 == 73u8 && c1 == 78u8 {
+        // IN: Deprecated Image Name
+        if (it.flags & FLAG_HAS_IMG_NAME) != 0u8 {
+            fail .InvalidImageParam { offset: start, line: cmd_line }
+        }
+        it.flags = it.flags | FLAG_HAS_IMG_NAME
+        return .ImageName(Span { start: start + 2u64, end })
+    } else if c0 == 73u8 && c1 == 80u8 {
+        // IP: Deprecated Image Polarity (POS / NEG)
+        let sp: Span = Span { start: start + 2u64, end }
+        if sp.eq_str(src, "POS") {
+            return .ImagePolarity(.Positive)
+        } else if sp.eq_str(src, "NEG") {
+            return .ImagePolarity(.Negative)
+        }
+        fail .InvalidImageParam { offset: start + 2u64, line: cmd_line }
+    } else if c0 == 73u8 && c1 == 82u8 {
+        // IR: Deprecated Image Rotation (0, 90, 180, 270)
+        let sp: Span = Span { start: start + 2u64, end }
+        if sp.eq_str(src, "0") {
+            return .ImageRotation(.Deg0)
+        } else if sp.eq_str(src, "90") {
+            return .ImageRotation(.Deg90)
+        } else if sp.eq_str(src, "180") {
+            return .ImageRotation(.Deg180)
+        } else if sp.eq_str(src, "270") {
+            return .ImageRotation(.Deg270)
+        }
+        fail .InvalidImageParam { offset: start + 2u64, line: cmd_line }
+    } else if c0 == 77u8 && c1 == 73u8 {
+        // MI: Deprecated Mirror Image
+        return parse_mi_body(src, start, end, cmd_line)?
+    } else if c0 == 79u8 && c1 == 70u8 {
+        // OF: Deprecated Offset Image
+        let pair: (f64, f64) = parse_ab_f64_pair(src, start, end, 0.0, cmd_line)?
+        return .ImageOffset { a: pair.0, b: pair.1 }
+    } else if c0 == 83u8 && c1 == 70u8 {
+        // SF: Deprecated Scale Factor
+        let pair: (f64, f64) = parse_ab_f64_pair(src, start, end, 1.0, cmd_line)?
+        return .ImageScaling { a: pair.0, b: pair.1 }
+    } else if c0 == 65u8 && c1 == 83u8 {
+        // AS: Deprecated Axis Select (AXBY / AYBX)
+        let sp: Span = Span { start: start + 2u64, end }
+        if sp.eq_str(src, "AXBY") {
+            return .AxisSelect(.AxBy)
+        } else if sp.eq_str(src, "AYBX") {
+            return .AxisSelect(.AyBx)
+        }
+        fail .InvalidImageParam { offset: start + 2u64, line: cmd_line }
+    }
+    fail .UnknownCommand { offset: start, line: cmd_line }
+}
+
+/// Parse a coordinate operation word sequence `[X<int>][Y<int>][I<int>][J<int>][D01|D02|D03]`.
+priv fn parse_coord_op(
+    src: [u8],
+    start: u64,
+    end: u64,
+    cf: CoordFormat,
+    modal_interp: bool,
+    line: u32,
+) -> GerberEvent fails { GerberError } {
+    let p: u64 = start
+    let x_val: Option<i64> = .None
+    let y_val: Option<i64> = .None
+    let i_val: Option<i64> = .None
+    let j_val: Option<i64> = .None
+    let op_code: u8 = 0u8 // 0 = none, 1 = D01, 2 = D02, 3 = D03
+
+    while p < end {
+        let tag: u8 = src[p]
+        if tag == 88u8 || tag == 89u8 || tag == 73u8 || tag == 74u8 {
+            p += 1u64
+            let nstart: u64 = p
+            if p < end && (src[p] == 45u8 || src[p] == 43u8) {
+                p += 1u64
+            }
+            while p < end && is_ascii_digit(src[p]) {
+                p += 1u64
+            }
+            let is_y: bool = tag == 89u8 || tag == 74u8
+            let nano: i64 = parse_coord_nano(src, nstart, p, is_y, cf, line)?
+            if tag == 88u8 {
+                if x_val.is_some() { fail .InvalidCoordinate { offset: nstart, line } }
+                x_val = .Some(nano)
+            } else if tag == 89u8 {
+                if y_val.is_some() { fail .InvalidCoordinate { offset: nstart, line } }
+                y_val = .Some(nano)
+            } else if tag == 73u8 {
+                if i_val.is_some() { fail .InvalidCoordinate { offset: nstart, line } }
+                i_val = .Some(nano)
+            } else {
+                if j_val.is_some() { fail .InvalidCoordinate { offset: nstart, line } }
+                j_val = .Some(nano)
+            }
+        } else if tag == 68u8 {
+            // Must be trailing D01/D1, D02/D2, or D03/D3
+            p += 1u64
+            let dlen: u64 = end - p
+            if dlen == 1u64 {
+                let b: u8 = src[p]
+                if b == 49u8 { op_code = 1u8 }
+                else if b == 50u8 { op_code = 2u8 }
+                else if b == 51u8 { op_code = 3u8 }
+                else { fail .UnknownCommand { offset: p, line } }
+                p = end
+            } else if dlen == 2u64 && src[p] == 48u8 {
+                let b: u8 = src[p + 1u64]
+                if b == 49u8 { op_code = 1u8 }
+                else if b == 50u8 { op_code = 2u8 }
+                else if b == 51u8 { op_code = 3u8 }
+                else { fail .UnknownCommand { offset: p, line } }
+                p = end
+            } else {
+                fail .UnknownCommand { offset: p, line }
+            }
+        } else {
+            fail .UnknownCommand { offset: p, line }
+        }
+    }
+
+    if op_code == 1u8 {
+        return .Interpolate { x: x_val, y: y_val, i: i_val, j: j_val }
+    } else if op_code == 2u8 {
+        if i_val.is_some() || j_val.is_some() {
+            fail .InvalidCoordinate { offset: start, line }
+        }
+        return .Move { x: x_val, y: y_val }
+    } else if op_code == 3u8 {
+        if i_val.is_some() || j_val.is_some() {
+            fail .InvalidCoordinate { offset: start, line }
+        }
+        return .Flash { x: x_val, y: y_val }
+    }
+
+    // No explicit D-code -> deprecated modal D01 (RS-274X §8.3)
+    if modal_interp {
+        return .Interpolate { x: x_val, y: y_val, i: i_val, j: j_val }
+    }
+    fail .CoordinateWithoutOperation { offset: start, line }
+}
+
+/// Parse standalone `D<num>` command (`D01`/`D02`/`D03` or `D10+` select aperture).
+priv fn parse_d_command(src: [u8], start: u64, end: u64, line: u32) -> GerberEvent fails { GerberError } {
+    if end - start < 2u64 {
+        fail .UnknownCommand { offset: start, line }
+    }
+    let digits: Span = Span { start: start + 1u64, end }
+    let val: u64 = parse_u64_slice(src, digits, line) catch {
+        _ => fail .InvalidApertureCode { offset: start + 1u64, line },
+    }
+    if val == 1u64 {
+        return .Interpolate { x: .None, y: .None, i: .None, j: .None }
+    } else if val == 2u64 {
+        return .Move { x: .None, y: .None }
+    } else if val == 3u64 {
+        return .Flash { x: .None, y: .None }
+    } else if val >= 10u64 && val <= 2147483647u64 {
+        return .SelectAperture(val.to_i32())
+    }
+    fail .InvalidApertureCode { offset: start + 1u64, line }
+}
+
+/// Parse a `G`-code function block (without trailing `*`).
+priv fn parse_g_command(
+    mut it: GerberCommandIter,
+    start: u64,
+    end: u64,
+    line: u32,
+) -> GerberEvent fails { GerberError } {
+    let src: [u8] = it.src
+    let len: u64 = end - start
+    if len < 2u64 {
+        fail .UnknownCommand { offset: start, line }
+    }
+
+    // Check G04 comment first (text may contain spaces or arbitrary ASCII except `*`)
+    if len >= 3u64 && src[start + 1u64] == 48u8 && src[start + 2u64] == 52u8 {
+        let p: u64 = start + 3u64
+        if p < end && src[p] == 32u8 {
+            p += 1u64
+        }
+        // Standard comment prefix `#@! `
+        if end - p >= 4u64
+            && src[p] == 35u8
+            && src[p + 1u64] == 64u8
+            && src[p + 2u64] == 33u8
+            && src[p + 3u64] == 32u8
+        {
+            return .Comment {
+                text: Span { start: p + 4u64, end },
+                is_standard: true,
+            }
+        }
+        return .Comment {
+            text: Span { start: p, end },
+            is_standard: false,
+        }
+    }
+
+    if len < 3u64 {
+        fail .UnknownCommand { offset: start, line }
+    }
+    let d0: u8 = src[start + 1u64]
+    let d1: u8 = src[start + 2u64]
+
+    if d0 == 48u8 && (d1 == 49u8 || d1 == 50u8 || d1 == 51u8) {
+        let mode: InterpolationMode = if d1 == 49u8 {
+            .Linear
+        } else if d1 == 50u8 {
+            .ClockwiseCircular
+        } else {
+            .CounterclockwiseCircular
+        }
+        // Combined deprecated form `G01X...Y...D01*`
+        if len > 3u64 {
+            if (it.flags & FLAG_HAS_CF) == 0u8 {
+                fail .OperationBeforeFormatSpec { offset: start + 3u64, line }
+            }
+            let rem: Span = trim_span(src, Span { start: start + 3u64, end })
+            if !rem.is_empty() {
+                it.pending_start = rem.start
+                it.pending_end = rem.end
+                it.pending_kind = PENDING_COORD_OP
+            }
+        }
+        return .Interpolation(mode)
+    }
+
+    if d0 == 51u8 && d1 == 54u8 && len == 3u64 {
+        return .RegionBegin
+    }
+    if d0 == 51u8 && d1 == 55u8 && len == 3u64 {
+        return .RegionEnd
+    }
+    if d0 == 53u8 && d1 == 52u8 {
+        // G54* or combined G54D10*
+        if len == 3u64 {
+            return .LegacySelectAperture
+        }
+        if src[start + 3u64] == 68u8 {
+            it.pending_start = start + 3u64
+            it.pending_end = end
+            it.pending_kind = PENDING_D_CMD
+            return .LegacySelectAperture
+        }
+        fail .UnknownCommand { offset: start, line }
+    }
+    if d0 == 55u8 && len == 3u64 {
+        if d1 == 48u8 { return .LegacyUnits(.Inches) }
+        if d1 == 49u8 { return .LegacyUnits(.Millimeters) }
+        if d1 == 52u8 { return .Quadrant(.Single) }
+        if d1 == 53u8 { return .Quadrant(.Multi) }
+    }
+    if d0 == 57u8 && len == 3u64 {
+        if d1 == 48u8 { return .LegacyCoordMode(.Absolute) }
+        if d1 == 49u8 { return .LegacyCoordMode(.Incremental) }
+    }
+    fail .UnknownCommand { offset: start, line }
+}
+
+/// Parse a function code command (`...*`) starting at `it.pos`.
+priv fn parse_function(mut it: GerberCommandIter) -> GerberEvent fails { GerberError } {
+    let src: [u8] = it.src
+    let n: u64 = src.len()
+    let cmd_start: u64 = it.pos
+    let cmd_line: u32 = it.line
+    let p: u64 = cmd_start
+
+    // Scan to terminating `*`
+    while p < n && src[p] != 42u8 {
+        if src[p] == 10u8 {
+            it.line += 1u32
+        }
+        p += 1u64
+    }
+    if p >= n {
+        fail .UnterminatedCommand { offset: cmd_start, line: cmd_line }
+    }
+    it.pos = p + 1u64
+
+    let trimmed: Span = trim_span(src, Span { start: cmd_start, end: p })
+    if trimmed.is_empty() {
+        fail .UnknownCommand { offset: cmd_start, line: cmd_line }
+    }
+    let s: u64 = trimmed.start
+    let e: u64 = trimmed.end
+    let first: u8 = src[s]
+
+    if first == 71u8 {
+        return parse_g_command(mut it, s, e, cmd_line)?
+    } else if first == 88u8 || first == 89u8 || first == 73u8 || first == 74u8 {
+        let .Some(cf) = it.coord_format() else {
+            fail .OperationBeforeFormatSpec { offset: s, line: cmd_line }
+        }
+        let modal: bool = (it.flags & FLAG_MODAL_INTERP) != 0u8
+        return parse_coord_op(src, s, e, cf, modal, cmd_line)?
+    } else if first == 68u8 {
+        return parse_d_command(src, s, e, cmd_line)?
+    } else if first == 77u8 {
+        // M02* (or legacy M00*)
+        let len: u64 = e - s
+        if (len == 3u64 && src[s + 1u64] == 48u8 && (src[s + 2u64] == 50u8 || src[s + 2u64] == 48u8))
+            || (len == 2u64 && (src[s + 1u64] == 50u8 || src[s + 1u64] == 48u8))
+        {
+            it.flags = it.flags | FLAG_SAW_EOF
+            return .EndOfFile
+        }
+        fail .UnknownCommand { offset: s, line: cmd_line }
+    }
+    fail .UnknownCommand { offset: s, line: cmd_line }
+}
+
+/// Advance the zero-allocation streaming iterator and yield the next `GerberEvent`, or `.None` at EOF.
+pub fn GerberCommandIter.next(mut it: GerberCommandIter) -> Option<GerberEvent> fails { GerberError } {
+    if it.pending_kind != PENDING_NONE {
+        let pk: u8 = it.pending_kind
+        let ps: u64 = it.pending_start
+        let pe: u64 = it.pending_end
+        it.pending_kind = PENDING_NONE
+        let ev: GerberEvent = if pk == PENDING_COORD_OP {
+            let .Some(cf) = it.coord_format() else {
+                fail .OperationBeforeFormatSpec { offset: ps, line: it.line }
+            }
+            let modal: bool = (it.flags & FLAG_MODAL_INTERP) != 0u8
+            parse_coord_op(it.src, ps, pe, cf, modal, it.line)?
+        } else {
+            parse_d_command(it.src, ps, pe, it.line)?
+        }
+        update_modal(mut it, ev)
+        return .Some(ev)
+    }
+
+    let src: [u8] = it.src
+    let n: u64 = src.len()
+    while it.pos < n && is_ascii_ws(src[it.pos]) {
+        if src[it.pos] == 10u8 {
+            it.line += 1u32
+        }
+        it.pos += 1u64
+    }
+    if it.pos >= n {
+        return .None
+    }
+
+    let ev: GerberEvent = if src[it.pos] == 37u8 {
+        parse_extended(mut it)?
+    } else {
+        parse_function(mut it)?
+    }
+    update_modal(mut it, ev)
+    .Some(ev)
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Owned AST Parser (`parse_gerber` & `parse_gerber_lenient`)
+// ---------------------------------------------------------------------------
+
+priv fn materialize_macro_val(src: [u8], v: MacroValView) -> MacroVal fails { GerberError } {
+    match v {
+        .Value(x) => .Value(x),
+        .Variable(n) => .Variable(n),
+        .Expr(sp) => .Expr(sp.to_str(src)?),
+    }
+}
+
+priv fn materialize_macro_bool(src: [u8], b: MacroBoolView) -> MacroBool fails { GerberError } {
+    match b {
+        .Value(x) => .Value(x),
+        .Variable(n) => .Variable(n),
+        .Expr(sp) => .Expr(sp.to_str(src)?),
+    }
+}
+
+priv fn materialize_macro_int(src: [u8], iv: MacroIntView) -> MacroInt fails { GerberError } {
+    match iv {
+        .Value(x) => .Value(x),
+        .Variable(n) => .Variable(n),
+        .Expr(sp) => .Expr(sp.to_str(src)?),
+    }
+}
+
+priv fn materialize_attr(src: [u8], attr: AttrView) -> AttributeEntry fails { GerberError } {
+    let name: str = attr.name.to_str(src)?
+    let values: Vec<str> = Vec.new<str>()
+    let ait: AttrArgIter = AttrArgIter.new(src, attr.args, attr.has_args)
+    loop {
+        let .Some(arg_sp) = ait.next() else { break }
+        values.push(arg_sp.to_str(src)?)
+    }
+    AttributeEntry { name, values }
+}
+
+priv fn materialize_aperture(src: [u8], av: ApertureDefView, line: u32) -> ApertureDef fails { GerberError } {
+    let shape: ApertureShape = match av.shape {
+        .Circle { diameter, hole_diameter } => .Circle { diameter, hole_diameter },
+        .Rectangle { x, y, hole_diameter } => .Rectangle { x, y, hole_diameter },
+        .Obround { x, y, hole_diameter } => .Obround { x, y, hole_diameter },
+        .Polygon { diameter, vertices, rotation, hole_diameter } => .Polygon {
+            diameter,
+            vertices,
+            rotation,
+            hole_diameter,
+        },
+        .Macro { name, args, has_args } => {
+            let mname: str = name.to_str(src)?
+            let params: Vec<MacroVal> = Vec.new<MacroVal>()
+            let mit: MacroArgIter = MacroArgIter.new(src, args, has_args, line)
+            loop {
+                let .Some(mv) = mit.next()? else { break }
+                params.push(materialize_macro_val(src, mv)?)
+            }
+            .Macro { name: mname, params }
+        }
+    }
+    ApertureDef { code: av.code, shape }
+}
+
+priv fn materialize_macro(src: [u8], name: Span, body: Span, line: u32) -> ApertureMacro fails { GerberError } {
+    let mname: str = name.to_str(src)?
+    let prims: Vec<MacroPrimitive> = Vec.new<MacroPrimitive>()
+    let pit: MacroPrimIter = MacroPrimIter.new(src, body, line)
+    loop {
+        let .Some(pv) = pit.next()? else { break }
+        let mp: MacroPrimitive = match pv {
+            .Comment(sp) => .Comment(sp.to_str(src)?),
+            .VarDef { index, expr } => .VarDef { index, expr: expr.to_str(src)? },
+            .Circle { exposure, diameter, center_x, center_y, rotation } => {
+                let rot: Option<MacroVal> = match rotation {
+                    .Some(r) => .Some(materialize_macro_val(src, r)?),
+                    .None => .None,
+                }
+                .Circle {
+                    exposure: materialize_macro_bool(src, exposure)?,
+                    diameter: materialize_macro_val(src, diameter)?,
+                    center_x: materialize_macro_val(src, center_x)?,
+                    center_y: materialize_macro_val(src, center_y)?,
+                    rotation: rot,
+                }
+            }
+            .Outline { exposure, num_vertices, points_span, rotation } => {
+                let pts: Vec<(MacroVal, MacroVal)> = Vec.with_capacity<(MacroVal, MacroVal)>((num_vertices + 1u32).to_u64())
+                let oit: OutlinePointIter = OutlinePointIter.new(src, points_span, num_vertices, line)
+                loop {
+                    let .Some(pt) = oit.next()? else { break }
+                    pts.push((materialize_macro_val(src, pt.0)?, materialize_macro_val(src, pt.1)?))
+                }
+                .Outline {
+                    exposure: materialize_macro_bool(src, exposure)?,
+                    points: pts,
+                    rotation: materialize_macro_val(src, rotation)?,
+                }
+            }
+            .Polygon { exposure, vertices, center_x, center_y, diameter, rotation } => .Polygon {
+                exposure: materialize_macro_bool(src, exposure)?,
+                vertices: materialize_macro_int(src, vertices)?,
+                center_x: materialize_macro_val(src, center_x)?,
+                center_y: materialize_macro_val(src, center_y)?,
+                diameter: materialize_macro_val(src, diameter)?,
+                rotation: materialize_macro_val(src, rotation)?,
+            },
+            .Moire {
+                center_x,
+                center_y,
+                outer_diameter,
+                ring_thickness,
+                gap,
+                max_rings,
+                crosshair_thickness,
+                crosshair_length,
+                rotation,
+            } => .Moire {
+                center_x: materialize_macro_val(src, center_x)?,
+                center_y: materialize_macro_val(src, center_y)?,
+                outer_diameter: materialize_macro_val(src, outer_diameter)?,
+                ring_thickness: materialize_macro_val(src, ring_thickness)?,
+                gap: materialize_macro_val(src, gap)?,
+                max_rings,
+                crosshair_thickness: materialize_macro_val(src, crosshair_thickness)?,
+                crosshair_length: materialize_macro_val(src, crosshair_length)?,
+                rotation: materialize_macro_val(src, rotation)?,
+            },
+            .Thermal { center_x, center_y, outer_diameter, inner_diameter, gap, rotation } => .Thermal {
+                center_x: materialize_macro_val(src, center_x)?,
+                center_y: materialize_macro_val(src, center_y)?,
+                outer_diameter: materialize_macro_val(src, outer_diameter)?,
+                inner_diameter: materialize_macro_val(src, inner_diameter)?,
+                gap: materialize_macro_val(src, gap)?,
+                rotation: materialize_macro_val(src, rotation)?,
+            },
+            .VectorLine { exposure, width, start_x, start_y, end_x, end_y, rotation } => .VectorLine {
+                exposure: materialize_macro_bool(src, exposure)?,
+                width: materialize_macro_val(src, width)?,
+                start_x: materialize_macro_val(src, start_x)?,
+                start_y: materialize_macro_val(src, start_y)?,
+                end_x: materialize_macro_val(src, end_x)?,
+                end_y: materialize_macro_val(src, end_y)?,
+                rotation: materialize_macro_val(src, rotation)?,
+            },
+            .CenterLine { exposure, width, height, center_x, center_y, rotation } => .CenterLine {
+                exposure: materialize_macro_bool(src, exposure)?,
+                width: materialize_macro_val(src, width)?,
+                height: materialize_macro_val(src, height)?,
+                center_x: materialize_macro_val(src, center_x)?,
+                center_y: materialize_macro_val(src, center_y)?,
+                rotation: materialize_macro_val(src, rotation)?,
+            },
+            .LowerLeftLine { exposure, width, height, lower_left_x, lower_left_y, rotation } => .LowerLeftLine {
+                exposure: materialize_macro_bool(src, exposure)?,
+                width: materialize_macro_val(src, width)?,
+                height: materialize_macro_val(src, height)?,
+                lower_left_x: materialize_macro_val(src, lower_left_x)?,
+                lower_left_y: materialize_macro_val(src, lower_left_y)?,
+                rotation: materialize_macro_val(src, rotation)?,
+            },
+        }
+        prims.push(mp)
+    }
+    ApertureMacro { name: mname, primitives: prims }
+}
+
+priv fn parse_gerber_impl(src: [u8], require_eof: bool) -> GerberDoc fails { GerberError } {
+    let doc: GerberDoc = GerberDoc.new()
+    let it: GerberCommandIter = GerberCommandIter.new(src)
+    loop {
+        let prev_pos: u64 = it.pos
+        let prev_line: u32 = it.line
+        let .Some(ev) = it.next()? else { break }
+        match ev {
+            .FormatSpec(cf) => {
+                doc.format_spec = .Some(cf)
+                doc.commands.push(.FormatSpec(cf))
+            }
+            .Units(u) => {
+                doc.units = .Some(u)
+                doc.commands.push(.Units(u))
+            }
+            .ApertureDef(av) => {
+                if doc.find_aperture_index(av.code).is_some() {
+                    fail .DuplicateAperture { code: av.code, offset: prev_pos, line: prev_line }
+                }
+                let ad1: ApertureDef = materialize_aperture(src, av, prev_line)?
+                let ad2: ApertureDef = materialize_aperture(src, av, prev_line)?
+                doc.apertures.push(ad1)
+                doc.commands.push(.ApertureDef(ad2))
+            }
+            .ApertureMacro { name, body } => {
+                let m1: ApertureMacro = materialize_macro(src, name, body, prev_line)?
+                let m2: ApertureMacro = materialize_macro(src, name, body, prev_line)?
+                doc.macros.push(m1)
+                doc.commands.push(.ApertureMacro(m2))
+            }
+            .LoadPolarity(p) => doc.commands.push(.LoadPolarity(p)),
+            .LoadMirroring(m) => doc.commands.push(.LoadMirroring(m)),
+            .LoadRotation(r) => doc.commands.push(.LoadRotation(r)),
+            .LoadScaling(s) => doc.commands.push(.LoadScaling(s)),
+            .StepRepeatOpen { repeat_x, repeat_y, step_x, step_y } => doc.commands.push(.StepRepeatOpen {
+                repeat_x,
+                repeat_y,
+                step_x,
+                step_y,
+            }),
+            .StepRepeatClose => doc.commands.push(.StepRepeatClose),
+            .ApertureBlockOpen(c) => doc.commands.push(.ApertureBlockOpen(c)),
+            .ApertureBlockClose => doc.commands.push(.ApertureBlockClose),
+            .FileAttr(av) => {
+                let a1: AttributeEntry = materialize_attr(src, av)?
+                let a2: AttributeEntry = materialize_attr(src, av)?
+                doc.file_attributes.push(a1)
+                doc.commands.push(.FileAttr(a2))
+            }
+            .ApertureAttr(av) => doc.commands.push(.ApertureAttr(materialize_attr(src, av)?)),
+            .ObjectAttr(av) => doc.commands.push(.ObjectAttr(materialize_attr(src, av)?)),
+            .DeleteAttr(sp) => {
+                if sp.is_empty() {
+                    doc.commands.push(.DeleteAttr(.None))
+                } else {
+                    doc.commands.push(.DeleteAttr(.Some(sp.to_str(src)?)))
+                }
+            }
+            .ImageName(sp) => {
+                let s1: str = sp.to_str(src)?
+                let s2: str = sp.to_str(src)?
+                doc.image_name = .Some(s1)
+                doc.commands.push(.ImageName(s2))
+            }
+            .ImagePolarity(p) => doc.commands.push(.ImagePolarity(p)),
+            .ImageMirroring(m) => doc.commands.push(.ImageMirroring(m)),
+            .ImageRotation(r) => doc.commands.push(.ImageRotation(r)),
+            .ImageOffset { a, b } => doc.commands.push(.ImageOffset { a, b }),
+            .ImageScaling { a, b } => doc.commands.push(.ImageScaling { a, b }),
+            .AxisSelect(a) => doc.commands.push(.AxisSelect(a)),
+            .Interpolate { x, y, i, j } => doc.commands.push(.Interpolate { x, y, i, j }),
+            .Move { x, y } => doc.commands.push(.Move { x, y }),
+            .Flash { x, y } => doc.commands.push(.Flash { x, y }),
+            .SelectAperture(c) => doc.commands.push(.SelectAperture(c)),
+            .Interpolation(m) => doc.commands.push(.Interpolation(m)),
+            .Comment { text, is_standard } => doc.commands.push(.Comment {
+                text: text.to_str(src)?,
+                is_standard,
+            }),
+            .RegionBegin => doc.commands.push(.RegionBegin),
+            .RegionEnd => doc.commands.push(.RegionEnd),
+            .LegacySelectAperture => doc.commands.push(.LegacySelectAperture),
+            .LegacyUnits(u) => {
+                if doc.units.is_none() {
+                    doc.units = .Some(u)
+                }
+                doc.commands.push(.LegacyUnits(u))
+            }
+            .Quadrant(q) => doc.commands.push(.Quadrant(q)),
+            .LegacyCoordMode(cm) => doc.commands.push(.LegacyCoordMode(cm)),
+            .EndOfFile => doc.commands.push(.EndOfFile),
+        }
+    }
+    if require_eof && !it.saw_eof() {
+        fail .MissingEndOfFile
+    }
+    doc
+}
+
+/// Parse a complete RS-274X / Gerber X2/X3 document into an owned `GerberDoc` AST.
+/// Requires a terminating `M02*` End-of-File statement and rejects duplicate aperture definitions.
+pub fn parse_gerber(src: [u8]) -> GerberDoc fails { GerberError } {
+    parse_gerber_impl(src, true)?
+}
+
+/// Parse a Gerber document into `GerberDoc` without requiring a trailing `M02*` statement
+/// (useful for inspecting fragments or partial CAM streams).
+pub fn parse_gerber_lenient(src: [u8]) -> GerberDoc fails { GerberError } {
+    parse_gerber_impl(src, false)?
+}
