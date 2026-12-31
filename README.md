@@ -113,6 +113,27 @@ let bytes: Vec<u8> = w.finish()
 | `state_writer_tests.blood` | 7 geometric state, arc bounding box, and writer round-trip tests |
 | `property_tests.blood` | 4 `@budget(max_heap_allocs: 0)` proofs, `std.Tape` round-trip property suite, and zero-trap fuzzers |
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `gerber_parser` 0.5.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`7310231333229316014`), ABBA interleaving, and `5×` liveness gates. Full harness and all 172 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 169-gerber-pcb Benchmark Workload (RS-274X / Gerber X2 PCB Manufacturing CAM Decode)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.420 ms/call | 3.001 ms/call | **Blood 7.15× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1968 KiB | 5600 KiB | -65% |
+| **Native ELF binary** (stripped release) | 220.8 KiB | 1884.1 KiB | -88% |
+| **Release build time** (cold) | 2.2s | 14.8s | 6.7× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.576 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 92.0 KiB / **36.9 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 63.5 KiB / **32.5 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0` (0.93s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 7.15× faster natively** (`0.420 ms` vs `3.001 ms`) and Blood runs **100% freestanding in WASM32** (`0.576 ms`, `32.5 KiB` `Oz` gz, `0` host imports), whereas `gerber_parser` 0.5.0 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -88% native ELF, and -65% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 MIT License — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
