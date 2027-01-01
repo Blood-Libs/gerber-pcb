@@ -1,0 +1,27 @@
+# gerber-pcb (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc RS-274X / Gerber X2 PCB manufacturing CAM codec: streaming commands, aperture macros, arc bounding boxes, graphics state & GerberWriter
+
+- Version: v0.1.0
+- Package name: gerber_pcb
+- Install: `blood pkg add github:Blood-Libs/gerber-pcb@v0.1.0 --name gerber_pcb`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/gerber-pcb
+- Docs: https://blood-libs.github.io/gerber-pcb/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.420 ms vs Rust 3.001 ms (7.15x Rust/Blood)
+- WASM32: Blood 0.576 ms (Rust N/A freestanding)
+- Native ELF: Blood 220.8 KiB vs Rust 1884.1 KiB (-88%)
+- Peak RSS: Blood 1968 KiB vs Rust 5600 KiB (-65%)
+
+## Modules (6 source files, 5841 LOC, 36 pub fn)
+- `error.blood` (195 LOC, 7 pub fn, 3 pub types)
+- `lexer.blood` (1036 LOC, 18 pub fn, 4 pub types)
+- `parser.blood` (1284 LOC, 2 pub fn, 1 pub types)
+- `state.blood` (555 LOC, 4 pub fn, 3 pub types)
+- `types.blood` (779 LOC, 3 pub fn, 35 pub types)
+- `writer.blood` (744 LOC, 2 pub fn, 1 pub types)
